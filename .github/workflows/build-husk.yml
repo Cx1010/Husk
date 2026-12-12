@@ -10,6 +10,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Select Xcode 26.3 & install build tools
         run: |
@@ -40,12 +42,18 @@ jobs:
           cp -R "$APP/android-system/"* build/android-system/
           cp -R "$APP/java-runtime/"* build/java-runtime/
 
-      - name: Patch Xcode 26.3 compatibility & build Husk.tipa
+      - name: Restore Husk 3.4 UI, apply ARM32 Round-2 fixes & build Husk.tipa
         run: |
           set -euo pipefail
+          # Preserve uploaded upgraded ARM32 translator, then checkout exact Husk 3.4 UI
           if [ -f src/translation-layer-next/husk_tl_arm32.c ]; then
-            mv -f src/translation-layer-next/husk_tl_arm32.c src/translation-layer-next/husk-tl-arm32.c
+            cp src/translation-layer-next/husk_tl_arm32.c /tmp/my-arm32.c
+          else
+            cp src/translation-layer-next/husk-tl-arm32.c /tmp/my-arm32.c
           fi
+          git checkout --force acfd7bcb6d1d2f6655a24e43d1d6f87cf142667a
+          rm -f src/translation-layer-next/husk_tl_arm32.c
+          cp /tmp/my-arm32.c src/translation-layer-next/husk-tl-arm32.c
 
           python3 - << 'PY'
           def patch(path, old, new):
@@ -55,22 +63,355 @@ jobs:
               with open(path, "w", encoding="utf-8") as f:
                   f.write(s.replace(old, new, 1))
 
-          # 1. Remove iOS 26-only HuskJITHelper & point MoltenVK to extracted .framework
+          # === A. ARM32 Round-2 Fixes (JavaVM AttachCurrentThread, LuaJIT mmap, JNI *V/*A, setjmp/sscanf/time) ===
+          arm = "src/translation-layer-next/husk-tl-arm32.c"
+
+          patch(arm,
+              """        uint32_t vmfn = JNI_VM_GETENV;
+        uint32_t *ve = (uint32_t *)host(vvt + 4 * 6); /* GetEnv is index 6 on JavaVM */
+        if (ve) *ve = vmfn;""",
+              """        uint32_t vmfn = JNI_VM_GETENV;
+        uint32_t vmnop = JNI_IMP_BASE + 513u * IMP_SLOT;
+        uint32_t *ve3 = (uint32_t *)host(vvt + 4 * 3); /* DestroyJavaVM */
+        uint32_t *ve4 = (uint32_t *)host(vvt + 4 * 4); /* AttachCurrentThread */
+        uint32_t *ve5 = (uint32_t *)host(vvt + 4 * 5); /* DetachCurrentThread */
+        uint32_t *ve6 = (uint32_t *)host(vvt + 4 * 6); /* GetEnv */
+        uint32_t *ve7 = (uint32_t *)host(vvt + 4 * 7); /* AttachCurrentThreadAsDaemon */
+        if (ve3) *ve3 = vmnop;
+        if (ve4) *ve4 = vmfn;
+        if (ve5) *ve5 = vmnop;
+        if (ve6) *ve6 = vmfn;
+        if (ve7) *ve7 = vmfn;""")
+
+          patch(arm,
+              """    if (pc == JNI_VM_GETENV) {
+        uint32_t *out = (uint32_t *)host(CPU.r[1]);
+        if (out) *out = JNI_ENV;
+        CPU.r[0] = 0;
+        return_to_lr();
+        return;
+    }""",
+              """    if (pc == JNI_VM_GETENV) {
+        uint32_t *out = (uint32_t *)host(CPU.r[1]);
+        if (out) *out = JNI_ENV;
+        CPU.r[0] = 0;
+        return_to_lr();
+        return;
+    }
+    if (pc == JNI_IMP_BASE + 513u * IMP_SLOT) {
+        CPU.r[0] = 0;
+        return_to_lr();
+        return;
+    }""")
+
+          extra_wrappers = """
+          static uint32_t load8(uint32_t a);
+          static void store32(uint32_t a, uint32_t v);
+          static void store8(uint32_t a, uint32_t v);
+          static uint32_t a32_alloc_aligned(uint32_t n, uint32_t align)
+          {
+              if (!Gmem || !n) return 0;
+              if (align < 16) align = 16;
+              uint32_t p = (Gheap + (align - 1u)) & ~(align - 1u);
+              n = (n + 15u) & ~15u;
+              if (p + n > GSTACK - 0x40000u) return 0;
+              Gheap = p + n;
+              memset(Gmem + p, 0, n);
+              return p;
+          }
+          static uint32_t wrap_mmap(uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags)
+          {
+              (void)addr; (void)prot;
+              uint32_t fd = load32(CPU.r[R_SP]);
+              uint32_t off = load32(CPU.r[R_SP] + 4);
+              uint32_t alen = (len + 4095u) & ~4095u;
+              if (!alen) alen = 4096u;
+              uint32_t va = a32_alloc_aligned(alen, 4096u);
+              if (!va) return 0xFFFFFFFFu;
+              if (!(flags & 0x20u) && (int32_t)fd >= 0) {
+                  uint8_t *dst = host(va);
+                  if (dst) {
+                      off_t cur = lseek((int)fd, 0, SEEK_CUR);
+                      lseek((int)fd, (off_t)off, SEEK_SET);
+                      size_t got = 0;
+                      while (got < len) {
+                          ssize_t r = read((int)fd, dst + got, len - got);
+                          if (r <= 0) break;
+                          got += (size_t)r;
+                      }
+                      if (cur >= 0) lseek((int)fd, cur, SEEK_SET);
+                  }
+              }
+              return va;
+          }
+          static uint32_t wrap_munmap(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
+          { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+          static uint32_t wrap_mprotect(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
+          { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+          static uint32_t wrap_mremap(uint32_t old_addr, uint32_t old_sz, uint32_t new_sz, uint32_t flags)
+          {
+              (void)flags;
+              uint32_t alen = (new_sz + 4095u) & ~4095u;
+              if (!alen) alen = 4096u;
+              uint32_t va = a32_alloc_aligned(alen, 4096u);
+              if (!va) return 0xFFFFFFFFu;
+              uint8_t *s = host(old_addr), *d = host(va);
+              if (s && d) memcpy(d, s, old_sz < new_sz ? old_sz : new_sz);
+              return va;
+          }
+          static uint32_t wrap_setjmp(uint32_t buf, uint32_t a1, uint32_t a2, uint32_t a3)
+          {
+              (void)a1; (void)a2; (void)a3;
+              if (host(buf)) {
+                  for (int i = 4; i <= 14; i++) store32(buf + (uint32_t)(i - 4) * 4, CPU.r[i]);
+                  store32(buf + 44, CPU.cpsr);
+                  for (int i = 8; i < 16; i++) {
+                      store32(buf + 48 + (uint32_t)(i - 8) * 8, (uint32_t)CPU.d[i]);
+                      store32(buf + 52 + (uint32_t)(i - 8) * 8, (uint32_t)(CPU.d[i] >> 32));
+                  }
+              }
+              return 0;
+          }
+          static uint32_t wrap_longjmp(uint32_t buf, uint32_t val, uint32_t a2, uint32_t a3)
+          {
+              (void)a2; (void)a3;
+              if (host(buf)) {
+                  for (int i = 4; i <= 14; i++) CPU.r[i] = load32(buf + (uint32_t)(i - 4) * 4);
+                  CPU.cpsr = load32(buf + 44);
+                  for (int i = 8; i < 16; i++) {
+                      uint32_t lo = load32(buf + 48 + (uint32_t)(i - 8) * 8);
+                      uint32_t hi = load32(buf + 52 + (uint32_t)(i - 8) * 8);
+                      CPU.d[i] = ((uint64_t)hi << 32) | lo;
+                  }
+              }
+              return val ? val : 1u;
+          }
+          static void tm_to_guest(uint32_t dst, const struct tm *t)
+          {
+              if (!dst || !t) return;
+              int32_t fields[9] = { t->tm_sec, t->tm_min, t->tm_hour, t->tm_mday,
+                                    t->tm_mon, t->tm_year, t->tm_wday, t->tm_yday, t->tm_isdst };
+              for (int i = 0; i < 9; i++) store32(dst + (uint32_t)i * 4, (uint32_t)fields[i]);
+          }
+          static void guest_to_tm(uint32_t src, struct tm *t)
+          {
+              memset(t, 0, sizeof(*t));
+              if (!src) return;
+              t->tm_sec = (int)load32(src + 0); t->tm_min = (int)load32(src + 4);
+              t->tm_hour = (int)load32(src + 8); t->tm_mday = (int)load32(src + 12);
+              t->tm_mon = (int)load32(src + 16); t->tm_year = (int)load32(src + 20);
+              t->tm_wday = (int)load32(src + 24); t->tm_yday = (int)load32(src + 28);
+              t->tm_isdst = (int)load32(src + 32);
+          }
+          static uint32_t G_tm_buf;
+          static uint32_t wrap_localtime(uint32_t tp, uint32_t a1, uint32_t a2, uint32_t a3)
+          {
+              (void)a1; (void)a2; (void)a3;
+              time_t t = (time_t)(int32_t)load32(tp);
+              struct tm out;
+              if (!localtime_r(&t, &out)) return 0;
+              if (!G_tm_buf) G_tm_buf = tl_a32_alloc(64);
+              tm_to_guest(G_tm_buf, &out);
+              return G_tm_buf;
+          }
+          static uint32_t wrap_localtime_r(uint32_t tp, uint32_t dst, uint32_t a2, uint32_t a3)
+          {
+              (void)a2; (void)a3;
+              time_t t = (time_t)(int32_t)load32(tp);
+              struct tm out;
+              if (!localtime_r(&t, &out)) return 0;
+              tm_to_guest(dst, &out);
+              return dst;
+          }
+          static uint32_t wrap_gmtime(uint32_t tp, uint32_t a1, uint32_t a2, uint32_t a3)
+          {
+              (void)a1; (void)a2; (void)a3;
+              time_t t = (time_t)(int32_t)load32(tp);
+              struct tm out;
+              if (!gmtime_r(&t, &out)) return 0;
+              if (!G_tm_buf) G_tm_buf = tl_a32_alloc(64);
+              tm_to_guest(G_tm_buf, &out);
+              return G_tm_buf;
+          }
+          static uint32_t wrap_gmtime_r(uint32_t tp, uint32_t dst, uint32_t a2, uint32_t a3)
+          {
+              (void)a2; (void)a3;
+              time_t t = (time_t)(int32_t)load32(tp);
+              struct tm out;
+              if (!gmtime_r(&t, &out)) return 0;
+              tm_to_guest(dst, &out);
+              return dst;
+          }
+          static uint32_t wrap_mktime(uint32_t src, uint32_t a1, uint32_t a2, uint32_t a3)
+          {
+              (void)a1; (void)a2; (void)a3;
+              struct tm t; guest_to_tm(src, &t);
+              time_t r = mktime(&t);
+              tm_to_guest(src, &t);
+              return (uint32_t)r;
+          }
+          static uint32_t wrap_strftime(uint32_t dst, uint32_t maxn, uint32_t fmt, uint32_t tm_va)
+          {
+              char *d = (char *)host(dst); const char *f = (const char *)host(fmt);
+              if (!d || !f || !maxn) return 0;
+              struct tm t; guest_to_tm(tm_va, &t);
+              return (uint32_t)strftime(d, maxn, f, &t);
+          }
+          static uint32_t wrap_clock(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
+          { (void)a0; (void)a1; (void)a2; (void)a3; return (uint32_t)clock(); }
+          static uint32_t wrap_strerror(uint32_t err, uint32_t a1, uint32_t a2, uint32_t a3)
+          {
+              (void)a1; (void)a2; (void)a3;
+              const char *s = strerror((int)err);
+              if (!s) s = "error";
+              uint32_t p = tl_a32_alloc((uint32_t)strlen(s) + 1);
+              if (p && host(p)) strcpy((char *)host(p), s);
+              return p;
+          }
+          static uint32_t wrap_strtok_r(uint32_t s, uint32_t delim, uint32_t saveptr, uint32_t a3)
+          {
+              (void)a3;
+              const char *d = (const char *)host(delim);
+              if (!d) return 0;
+              uint32_t cur = s ? s : load32(saveptr);
+              if (!cur) return 0;
+              while (load8(cur) && strchr(d, (char)load8(cur))) cur++;
+              if (!load8(cur)) { store32(saveptr, 0); return 0; }
+              uint32_t start = cur;
+              while (load8(cur) && !strchr(d, (char)load8(cur))) cur++;
+              if (load8(cur)) { store8(cur, 0); cur++; }
+              store32(saveptr, load8(cur) ? cur : 0);
+              return start;
+          }
+          static uint32_t wrap_sscanf(uint32_t s_va, uint32_t fmt_va, uint32_t a2, uint32_t a3)
+          {
+              const char *s = (const char *)host(s_va), *f = (const char *)host(fmt_va);
+              if (!s || !f) return 0;
+              uint32_t ptrs[12];
+              ptrs[0] = a2; ptrs[1] = a3;
+              for (int i = 2; i < 12; i++) ptrs[i] = load32(CPU.r[R_SP] + (uint32_t)(i - 2) * 4);
+              void *h[12];
+              for (int i = 0; i < 12; i++) h[i] = host(ptrs[i]);
+              return (uint32_t)sscanf(s, f, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11]);
+          }
+          static uint32_t wrap_setvbuf(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
+          { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+          static uint32_t wrap_setlocale(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
+          { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+          static uint32_t wrap_fsync(uint32_t fd, uint32_t a1, uint32_t a2, uint32_t a3)
+          { (void)a1; (void)a2; (void)a3; return (uint32_t)fsync((int)fd); }
+          static uint32_t wrap_ftruncate(uint32_t fd, uint32_t len, uint32_t a2, uint32_t a3)
+          { (void)a2; (void)a3; return (uint32_t)ftruncate((int)fd, (off_t)len); }
+          static uint32_t wrap_chmod(uint32_t p, uint32_t m, uint32_t a2, uint32_t a3)
+          { (void)a2; (void)a3; const char *s = (const char *)host(p); return s ? (uint32_t)chmod(s, (mode_t)m) : 0xFFFFFFFFu; }
+          """
+          patch(arm, "static void seed_imports(void)", extra_wrappers + "\nstatic void seed_imports(void)")
+          patch(arm,
+              'intern_imp("malloc", (void *)(uintptr_t)wrap_malloc, 0);',
+              'intern_imp("malloc", (void *)(uintptr_t)wrap_malloc, 0);\n'
+              '    intern_imp("mmap", (void *)(uintptr_t)wrap_mmap, 0);\n'
+              '    intern_imp("munmap", (void *)(uintptr_t)wrap_munmap, 0);\n'
+              '    intern_imp("mprotect", (void *)(uintptr_t)wrap_mprotect, 0);\n'
+              '    intern_imp("mremap", (void *)(uintptr_t)wrap_mremap, 0);\n'
+              '    intern_imp("setjmp", (void *)(uintptr_t)wrap_setjmp, 0);\n'
+              '    intern_imp("sigsetjmp", (void *)(uintptr_t)wrap_setjmp, 0);\n'
+              '    intern_imp("longjmp", (void *)(uintptr_t)wrap_longjmp, 0);\n'
+              '    intern_imp("siglongjmp", (void *)(uintptr_t)wrap_longjmp, 0);\n'
+              '    intern_imp("localtime", (void *)(uintptr_t)wrap_localtime, 0);\n'
+              '    intern_imp("localtime_r", (void *)(uintptr_t)wrap_localtime_r, 0);\n'
+              '    intern_imp("gmtime", (void *)(uintptr_t)wrap_gmtime, 0);\n'
+              '    intern_imp("gmtime_r", (void *)(uintptr_t)wrap_gmtime_r, 0);\n'
+              '    intern_imp("mktime", (void *)(uintptr_t)wrap_mktime, 0);\n'
+              '    intern_imp("strftime", (void *)(uintptr_t)wrap_strftime, 0);\n'
+              '    intern_imp("clock", (void *)(uintptr_t)wrap_clock, 0);\n'
+              '    intern_imp("strerror", (void *)(uintptr_t)wrap_strerror, 0);\n'
+              '    intern_imp("strtok_r", (void *)(uintptr_t)wrap_strtok_r, 0);\n'
+              '    intern_imp("sscanf", (void *)(uintptr_t)wrap_sscanf, 0);\n'
+              '    intern_imp("setvbuf", (void *)(uintptr_t)wrap_setvbuf, 0);\n'
+              '    intern_imp("setlocale", (void *)(uintptr_t)wrap_setlocale, 0);\n'
+              '    intern_imp("fsync", (void *)(uintptr_t)wrap_fsync, 0);\n'
+              '    intern_imp("ftruncate", (void *)(uintptr_t)wrap_ftruncate, 0);\n'
+              '    intern_imp("chmod", (void *)(uintptr_t)wrap_chmod, 0);')
+
+          jni_v_code = """
+          static uint32_t jni_invoke_v(int kind, uint32_t *a)
+          {
+              tl_jmeth *m = from_mid(a[2]);
+              if (!m) return 0;
+              jobj *self = kind == 2 ? NULL : from_h(a[1]);
+              jvalue args[16]; memset(args, 0, sizeof(args));
+              uint32_t vp = a[3];
+              for (int i = 0; i < m->nargs && i < 16; i++) {
+                  char k = m->argk[i];
+                  if (k == 'J' || k == 'D') {
+                      vp = (vp + 7u) & ~7u;
+                      uint32_t lo = load32(vp), hi = load32(vp + 4); vp += 8;
+                      args[i].j = ((uint64_t)hi << 32) | lo;
+                  } else if (k == 'F') {
+                      vp = (vp + 7u) & ~7u;
+                      uint32_t lo = load32(vp), hi = load32(vp + 4); vp += 8;
+                      union { uint64_t u; double d; } u = { ((uint64_t)hi << 32) | lo };
+                      args[i].f = (float)u.d;
+                  } else if (k == 'L' || k == '[') {
+                      args[i].l = from_h(load32(vp)); vp += 4;
+                  } else {
+                      args[i].i = (int32_t)load32(vp); vp += 4;
+                  }
+              }
+              return pack_ret(m, tl_jni_invoke(self, m, false, args));
+          }
+          static uint32_t jni_invoke_a(int kind, uint32_t *a)
+          {
+              tl_jmeth *m = from_mid(a[2]);
+              if (!m) return 0;
+              jobj *self = kind == 2 ? NULL : from_h(a[1]);
+              jvalue args[16]; memset(args, 0, sizeof(args));
+              uint32_t ap = a[3];
+              for (int i = 0; i < m->nargs && i < 16; i++) {
+                  char k = m->argk[i];
+                  uint32_t lo = load32(ap + (uint32_t)i * 8), hi = load32(ap + (uint32_t)i * 8 + 4);
+                  if (k == 'J' || k == 'D') args[i].j = ((uint64_t)hi << 32) | lo;
+                  else if (k == 'L' || k == '[') args[i].l = from_h(lo);
+                  else args[i].i = (int32_t)lo;
+              }
+              return pack_ret(m, tl_jni_invoke(self, m, false, args));
+          }
+          """
+          patch(arm, "static uint32_t jcall(int id, uint32_t *a)", jni_v_code + "\nstatic uint32_t jcall(int id, uint32_t *a)")
+          patch(arm,
+              """    case J_CallObjectMethod:
+    case J_CallBooleanMethod:
+    case J_CallIntMethod:
+    case J_CallVoidMethod:
+        return jni_invoke(0, a);
+    case J_CallStaticObjectMethod:
+    case J_CallStaticIntMethod:
+    case J_CallStaticVoidMethod:
+        return jni_invoke(2, a);""",
+              """    case 34: case 37: case 40: case 43: case 46: case 49: case 52: case 55: case 58: case 61:
+        return jni_invoke(0, a);
+    case 35: case 38: case 41: case 44: case 47: case 50: case 53: case 56: case 59: case 62:
+        return jni_invoke_v(0, a);
+    case 36: case 39: case 42: case 45: case 48: case 51: case 54: case 57: case 60: case 63:
+        return jni_invoke_a(0, a);
+    case 114: case 117: case 120: case 123: case 126: case 129: case 132: case 135: case 138: case 141:
+        return jni_invoke(2, a);
+    case 115: case 118: case 121: case 124: case 127: case 130: case 133: case 136: case 139: case 142:
+        return jni_invoke_v(2, a);
+    case 116: case 119: case 122: case 125: case 128: case 131: case 134: case 137: case 140: case 143:
+        return jni_invoke_a(2, a);""")
+
+          # === B. Xcode 26.3 / iOS 15 compatibility patches ===
           patch("src/app/project.yml", "      - target: HuskJITHelper\n", "")
           patch("src/app/project.yml",
                 "../../build/ios-arm64/lib/MoltenVK.xcframework",
                 "../../build/ios-arm64/lib/MoltenVK.framework")
-
-          # 2. Skip iOS 26-only HuskJITHelper check in package_ipa.sh
           patch("scripts/package_ipa.sh",
                 'for f in "$APP/PlugIns/HuskJITHelper.appex/HuskJITHelper" \\',
                 'for f in \\')
-
-          # 3. Fix 3 Swift 6.2 / iOS 15 compatibility errors on Xcode 26.3
           patch("src/app/Husk/ApkMetadata.swift",
                 "let best = found.first { $0.locale == 0 } ?? found[0]",
                 "guard let best = found.first(where: { $0.locale == 0 }) ?? found.first else { return nil }")
-
           patch("src/app/Husk/HuskBridgeFS.swift",
                 '        let script = "for p in " + safe.joined(separator: " ") + "; do "\n'
                 '                   + "echo \\"#P $p\\"; "\n'
@@ -88,11 +429,9 @@ jobs:
                 '            "pm path \\"$p\\" 2>/dev/null | sed \'s/^package://\' | ",\n'
                 '            "while read a; do stat -c %s \\"$a\\" 2>/dev/null; done; done"\n'
                 '        ].joined()')
-
           patch("src/app/Husk/HuskBridgeFS.swift",
                 "let line = raw.trimmingCharacters(in: .whitespaces)",
                 "let line = String(raw).trimmingCharacters(in: CharacterSet.whitespaces)")
-
           patch("src/app/Husk/ProfileView.swift",
                 "                if account.signedIn {\n"
                 "                    ToolbarItem(placement: .primaryAction) {",
