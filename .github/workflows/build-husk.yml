@@ -43,6 +43,10 @@ jobs:
       - name: Patch Xcode 26.3 compatibility & build Husk.tipa
         run: |
           set -euo pipefail
+          if [ -f src/translation-layer-next/husk_tl_arm32.c ]; then
+            mv -f src/translation-layer-next/husk_tl_arm32.c src/translation-layer-next/husk-tl-arm32.c
+          fi
+
           python3 - << 'PY'
           def patch(path, old, new):
               with open(path, "r", encoding="utf-8") as f:
@@ -57,7 +61,12 @@ jobs:
                 "../../build/ios-arm64/lib/MoltenVK.xcframework",
                 "../../build/ios-arm64/lib/MoltenVK.framework")
 
-          # 2. Fix 3 Swift 6.2 / iOS 15 compatibility errors on Xcode 26.3
+          # 2. Skip iOS 26-only HuskJITHelper check in package_ipa.sh
+          patch("scripts/package_ipa.sh",
+                'for f in "$APP/PlugIns/HuskJITHelper.appex/HuskJITHelper" \\',
+                'for f in \\')
+
+          # 3. Fix 3 Swift 6.2 / iOS 15 compatibility errors on Xcode 26.3
           patch("src/app/Husk/ApkMetadata.swift",
                 "let best = found.first { $0.locale == 0 } ?? found[0]",
                 "guard let best = found.first(where: { $0.locale == 0 }) ?? found.first else { return nil }")
