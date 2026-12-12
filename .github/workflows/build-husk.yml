@@ -11,11 +11,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Select newest Xcode and install dependencies
         run: |
+          NEWEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Using Xcode: $NEWEST_XCODE"
+          sudo xcode-select -s "$NEWEST_XCODE/Contents/Developer"
+          xcodebuild -version
           brew update
           brew install meson ninja pkg-config xcodegen qemu cmake autoconf automake libtool gettext glib
           rustup target add aarch64-apple-ios
+
+      - name: Patch WebKit ANGLE unsupported clang flag
+        run: |
+          python3 - << 'EOF'
+          p = "scripts/build_angle_ios.sh"
+          s = open(p).read()
+          anchor = 'cd "$WK/Source/ThirdParty/ANGLE"'
+          fix = 'find "$WK/Configurations" "$WK/Source/ThirdParty/ANGLE" -type f \\( -name "*.xcconfig" -o -name "*.pbxproj" \\) -exec sed -i "" "s/-fno-strict-bool=truncate//g" {} + || true\n' + anchor
+          assert anchor in s
+          open(p, "w").write(s.replace(anchor, fix, 1))
+          EOF
 
       - name: Build Husk IPA and TrollStore TIPA
         run: |
