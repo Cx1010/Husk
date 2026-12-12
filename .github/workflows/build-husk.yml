@@ -42,7 +42,7 @@ jobs:
           cp -R "$APP/android-system/"* build/android-system/
           cp -R "$APP/java-runtime/"* build/java-runtime/
 
-      - name: Restore Husk 3.4 UI, apply ARM32 Round-3 fixes + diagnostics & build Husk.tipa
+      - name: Restore Husk 3.4 UI, apply ARM32 Round-4 fixes + GL/ETC1/X-Ray & build Husk.tipa
         run: |
           set -euo pipefail
           if [ -f src/translation-layer-next/husk_tl_arm32.c ]; then
@@ -516,6 +516,160 @@ jobs:
               '        return jni_invoke_v(2, a);\n'
               '    case 116: case 119: case 122: case 125: case 128: case 131: case 134: case 137: case 140: case 143:\n'
               '        return jni_invoke_a(2, a);')
+
+          # 5. Real uname() implementation (called during nativeInit)
+          uname_code = (
+              "static uint32_t wrap_uname(uint32_t buf, uint32_t a1, uint32_t a2, uint32_t a3)\n"
+              "{\n"
+              "    (void)a1; (void)a2; (void)a3;\n"
+              "    uint8_t *p = host(buf);\n"
+              "    if (!p) return 0xFFFFFFFFu;\n"
+              "    memset(p, 0, 65 * 6);\n"
+              "    strcpy((char *)(p + 0), \"Linux\");\n"
+              "    strcpy((char *)(p + 65), \"localhost\");\n"
+              "    strcpy((char *)(p + 130), \"5.10.0\");\n"
+              "    strcpy((char *)(p + 195), \"#1 SMP PREEMPT\");\n"
+              "    strcpy((char *)(p + 260), \"armv7l\");\n"
+              "    return 0;\n"
+              "}\n"
+          )
+          patch(arm, "static void seed_imports(void)", uname_code + "\nstatic void seed_imports(void)")
+          patch(arm,
+              '    intern_imp("chmod", (void *)(uintptr_t)wrap_chmod, 0);',
+              '    intern_imp("chmod", (void *)(uintptr_t)wrap_chmod, 0);\n'
+              '    intern_imp("uname", (void *)(uintptr_t)wrap_uname, 0);')
+
+          # 6. Log first 30 fopen calls to verify APK / script / asset loading
+          patch(arm,
+              '    FILE *fp = fopen(p, m);\n'
+              '    sync_errno();\n'
+              '    return file_to_guest(fp);',
+              '    FILE *fp = fopen(p, m);\n'
+              '    sync_errno();\n'
+              '    static int fopen_log_n = 0;\n'
+              '    if (fopen_log_n++ < 30) tl_log_line("a32: fopen(%s, %s) -> %s", p, m, fp ? "OK" : "FAIL");\n'
+              '    return file_to_guest(fp);')
+
+          # 7. ETC1 (.pkm) support on ANGLE Metal ES 3.0 + GL X-Ray counters & shader error logging
+          patch(arm,
+              '/* OpenGL ES 2.0 dispatcher through Husk\'s ANGLE (tl_egl_resolve) */\n'
+              'static uint32_t wrap_gl(const char *nm, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)\n'
+              '{',
+              'static uint32_t G_gl_clear, G_gl_prog, G_gl_draw, G_gl_tex, G_gl_ctex, G_gl_vp, G_gl_shader, G_gl_link;\n'
+              'static int32_t G_gl_vp_w, G_gl_vp_h;\n'
+              '/* OpenGL ES 2.0 dispatcher through Husk\'s ANGLE (tl_egl_resolve) */\n'
+              'static uint32_t wrap_gl(const char *nm, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)\n'
+              '{\n'
+              '    if (!strcmp(nm, "glClear")) G_gl_clear++;\n'
+              '    else if (!strcmp(nm, "glUseProgram")) G_gl_prog++;\n'
+              '    else if (!strcmp(nm, "glDrawElements") || !strcmp(nm, "glDrawArrays")) G_gl_draw++;\n'
+              '    else if (!strcmp(nm, "glTexImage2D")) G_gl_tex++;\n'
+              '    else if (!strcmp(nm, "glCompressedTexImage2D")) G_gl_ctex++;\n'
+              '    else if (!strcmp(nm, "glViewport")) { G_gl_vp++; G_gl_vp_w = (int32_t)r2; G_gl_vp_h = (int32_t)r3; }\n'
+              '    else if (!strcmp(nm, "glCompileShader")) G_gl_shader++;\n'
+              '    else if (!strcmp(nm, "glLinkProgram")) G_gl_link++;')
+
+          patch(arm,
+              '    if (!strcmp(nm, "glGetShaderiv") || !strcmp(nm, "glGetProgramiv")) {\n'
+              '        ((void (*)(uint32_t, uint32_t, void *))fn)(r0, r1, host(r2)); return 0;\n'
+              '    }',
+              '    if (!strcmp(nm, "glGetShaderiv") || !strcmp(nm, "glGetProgramiv")) {\n'
+              '        int32_t *out = (int32_t *)host(r2);\n'
+              '        ((void (*)(uint32_t, uint32_t, void *))fn)(r0, r1, out);\n'
+              '        if (out && *out == 0 && (r1 == 0x8B81u || r1 == 0x8B82u)) {\n'
+              '            char ilog[256] = {0}; int32_t ilen = 0;\n'
+              '            void (*glog)(uint32_t, int32_t, int32_t *, char *) = tl_egl_resolve(r1 == 0x8B81u ? "glGetShaderInfoLog" : "glGetProgramInfoLog");\n'
+              '            if (glog) glog(r0, 255, &ilen, ilog);\n'
+              '            tl_log_line("a32: %s FAILED obj=%u: %s", nm, r0, ilog);\n'
+              '        }\n'
+              '        return 0;\n'
+              '    }')
+
+          patch(arm,
+              '        const char *s = ((const char *(*)(uint32_t))fn)(r0);\n'
+              '        if (!s) return 0;\n'
+              '        uint32_t p = halloc((uint32_t)strlen(s) + 1u);\n'
+              '        if (p) memcpy(host(p), s, strlen(s) + 1u);',
+              '        const char *s = ((const char *(*)(uint32_t))fn)(r0);\n'
+              '        if (!s) return 0;\n'
+              '        const char *extra = (r0 == 0x1F03u && !strstr(s, "GL_OES_compressed_ETC1_RGB8_texture")) ? " GL_OES_compressed_ETC1_RGB8_texture" : "";\n'
+              '        size_t sl = strlen(s), el = strlen(extra);\n'
+              '        uint32_t p = halloc((uint32_t)(sl + el + 1u));\n'
+              '        if (p) { memcpy(host(p), s, sl); memcpy((char *)host(p) + sl, extra, el + 1u); }')
+
+          patch(arm,
+              '    if (!strcmp(nm, "glCompressedTexImage2D")) {\n'
+              '        uint32_t h = stk(0), border = stk(1), img_sz = stk(2), data = stk(3);\n'
+              '        ((void (*)(uint32_t, int32_t, uint32_t, int32_t, int32_t, int32_t, int32_t, const void *))fn)(\n'
+              '            r0, (int32_t)r1, r2, (int32_t)r3, (int32_t)h, (int32_t)border, (int32_t)img_sz, data ? host(data) : NULL);\n'
+              '        return 0;\n'
+              '    }',
+              '    if (!strcmp(nm, "glCompressedTexImage2D")) {\n'
+              '        uint32_t h = stk(0), border = stk(1), img_sz = stk(2), data = stk(3);\n'
+              '        uint32_t ifmt = (r2 == 0x8D64u) ? 0x9274u : r2; /* ETC1 -> ETC2 on ES3 ANGLE Metal */\n'
+              '        ((void (*)(uint32_t, int32_t, uint32_t, int32_t, int32_t, int32_t, int32_t, const void *))fn)(\n'
+              '            r0, (int32_t)r1, ifmt, (int32_t)r3, (int32_t)h, (int32_t)border, (int32_t)img_sz, data ? host(data) : NULL);\n'
+              '        return 0;\n'
+              '    }')
+
+          # 8. Log failed JNI GetMethodID/GetFieldID + add GetStringUTFLength & ByteArray JNI functions
+          patch(arm,
+              '        tl_jmeth *m = tl_jni_method(c->klass.jc, nm, sg, id == J_GetStaticMethodID);\n'
+              '        return to_mid(m);',
+              '        tl_jmeth *m = tl_jni_method(c->klass.jc, nm, sg, id == J_GetStaticMethodID);\n'
+              '        if (!m) tl_log_line("a32: Get%sMethodID %s.%s%s failed", id == J_GetStaticMethodID ? "Static" : "", c->klass.jc->name, nm, sg);\n'
+              '        return to_mid(m);')
+
+          patch(arm,
+              '    case J_ReleaseStringUTFChars: return 0;',
+              '    case 168: { jobj *s = from_h(a[1]); const char *u = tl_jni_string(s); return u ? (uint32_t)strlen(u) : 0; }\n'
+              '    case J_ReleaseStringUTFChars: return 0;\n'
+              '    case 184: { /* GetByteArrayElements */\n'
+              '        jobj *o = from_h(a[1]);\n'
+              '        if (!o || o->kind != TL_K_PRIM_ARRAY || !o->arr.data) return 0;\n'
+              '        uint32_t nb = o->arr.len * (o->arr.esz ? o->arr.esz : 1u);\n'
+              '        uint32_t p = halloc(nb ? nb : 1u);\n'
+              '        if (p && nb) memcpy(host(p), o->arr.data, nb);\n'
+              '        if (a[2] && host(a[2])) *(uint8_t *)host(a[2]) = 1;\n'
+              '        return p;\n'
+              '    }\n'
+              '    case 192: return 0; /* ReleaseByteArrayElements */\n'
+              '    case 200: { /* GetByteArrayRegion */\n'
+              '        jobj *o = from_h(a[1]); uint32_t start = a[2], len = a[3], dst = load32(CPU.r[R_SP]);\n'
+              '        if (o && o->kind == TL_K_PRIM_ARRAY && o->arr.data && host(dst) && start + len <= o->arr.len)\n'
+              '            memcpy(host(dst), (const uint8_t *)o->arr.data + start, len);\n'
+              '        return 0;\n'
+              '    }')
+
+          # 9. Fix tl_a32_jni_native extra stack arguments + log JNI native calls & GL frame summary
+          patch(arm,
+              '    /* push extras */\n'
+              '    uint32_t sp = GSTACK;\n'
+              '    for (int i = ne - 1; i >= 0; i--) { sp -= 4; store32(sp, extra[i]); }\n'
+              '    uint32_t save_sp = CPU.r[R_SP];\n'
+              '    int32_t r = tl_a32_call(pc, rs[0], rs[1], rs[2], rs[3]);\n'
+              '    (void)save_sp;',
+              '    int nested = Gdepth++;\n'
+              '    if (!nested) pthread_mutex_lock(&Glk);\n'
+              '    uint32_t save_sp = CPU.r[R_SP];\n'
+              '    uint32_t sp = (save_sp >= GHEAP && save_sp <= GSTACK) ? save_sp : GSTACK;\n'
+              '    for (int i = ne - 1; i >= 0; i--) { sp -= 4; store32(sp, extra[i]); }\n'
+              '    CPU.r[R_SP] = sp;\n'
+              '    int32_t r = a32_call_inner(pc, rs[0], rs[1], rs[2], rs[3]);\n'
+              '    CPU.r[R_SP] = save_sp;\n'
+              '    if (--Gdepth == 0) pthread_mutex_unlock(&Glk);\n'
+              '    static int jni_nat_n = 0, render_n = 0;\n'
+              '    int is_render = (m && m->name && !strcmp(m->name, "nativeRender"));\n'
+              '    if (is_render) {\n'
+              '        render_n++;\n'
+              '        if (render_n == 1 || render_n == 2 || render_n == 10) {\n'
+              '            uint32_t (*gerr)(void) = tl_egl_resolve("glGetError");\n'
+              '            tl_log_line("a32: GL_STAT frame#%d clear=%u prog=%u draw=%u tex=%u ctex=%u vp=%u(%dx%d) sh=%u lk=%u err=%#x",\n'
+              '                render_n, G_gl_clear, G_gl_prog, G_gl_draw, G_gl_tex, G_gl_ctex, G_gl_vp, G_gl_vp_w, G_gl_vp_h, G_gl_shader, G_gl_link, gerr ? gerr() : 0);\n'
+              '        }\n'
+              '    } else if (jni_nat_n++ < 30 && m && m->name) {\n'
+              '        tl_log_line("a32: JNI_NATIVE %s.%s -> %d", m->cls && m->cls->jc ? m->cls->jc->name : "?", m->name, r);\n'
+              '    }')
 
           patch("src/app/project.yml", "      - target: HuskJITHelper\n", "")
           patch("src/app/project.yml",
