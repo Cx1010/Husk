@@ -1,0 +1,31 @@
+name: Build Husk (TrollStore .tipa & .ipa)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          brew update
+          brew install meson ninja pkg-config xcodegen qemu cmake autoconf automake libtool gettext glib
+          rustup target add aarch64-apple-ios
+
+      - name: Build Husk IPA and TrollStore TIPA
+        run: |
+          chmod +x scripts/*.sh
+          ./scripts/ci_build.sh build/Husk.ipa
+
+      - name: Upload Husk.tipa and Husk.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Husk-ARM32-Mod
+          path: |
+            build/Husk.tipa
+            build/Husk.ipa
