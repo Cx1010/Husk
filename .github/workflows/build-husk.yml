@@ -42,7 +42,7 @@ jobs:
           cp -R "$APP/android-system/"* build/android-system/
           cp -R "$APP/java-runtime/"* build/java-runtime/
 
-      - name: Restore Husk 3.4 UI, apply ARM32 Round-2 fixes & build Husk.tipa
+      - name: Restore Husk 3.4 UI, apply ARM32 Round-3 fixes + diagnostics & build Husk.tipa
         run: |
           set -euo pipefail
           if [ -f src/translation-layer-next/husk_tl_arm32.c ]; then
@@ -64,6 +64,7 @@ jobs:
 
           arm = "src/translation-layer-next/husk-tl-arm32.c"
 
+          # 1. JavaVM full vtable (DestroyJavaVM, AttachCurrentThread, DetachCurrentThread, GetEnv, AttachCurrentThreadAsDaemon)
           patch(arm,
               '        uint32_t vmfn = JNI_VM_GETENV;\n'
               '        uint32_t *ve = (uint32_t *)host(vvt + 4 * 6); /* GetEnv is index 6 on JavaVM */\n'
@@ -102,6 +103,79 @@ jobs:
               '        return;\n'
               '    }')
 
+          # 2. Format __android_log_print arguments properly so we see real Cocos2d-x / Lua messages!
+          patch(arm,
+              'static int wrap_log(int prio, uint32_t tag, uint32_t msg)\n'
+              '{\n'
+              '    (void)prio;\n'
+              '    tl_log_line("a32: %s: %s", host(tag) ? (char *)host(tag) : "?", host(msg) ? (char *)host(msg) : "");\n'
+              '    return 0;\n'
+              '}',
+              'static uint32_t load32(uint32_t a);\n'
+              'static int wrap_log(int prio, uint32_t tag, uint32_t fmt_va)\n'
+              '{\n'
+              '    (void)prio;\n'
+              '    const char *t = host(tag) ? (const char *)host(tag) : "?";\n'
+              '    const char *f = host(fmt_va) ? (const char *)host(fmt_va) : "";\n'
+              '    char out[512]; int o = 0, ai = 0;\n'
+              '    for (const char *p = f; *p && o < 490; ) {\n'
+              '        if (*p != \'%\' || p[1] == \'%\') { out[o++] = *p++; if (p[-1] == \'%\' && *p == \'%\') p++; continue; }\n'
+              '        p++;\n'
+              '        while (*p && strchr("-+0 #.*0123456789hlLz", *p)) p++;\n'
+              '        char sp = *p ? *p++ : 0;\n'
+              '        uint32_t v = (ai == 0) ? CPU.r[3] : load32(CPU.r[R_SP] + (uint32_t)(ai - 1) * 4);\n'
+              '        ai++;\n'
+              '        if (sp == \'s\') {\n'
+              '            const char *s = host(v) ? (const char *)host(v) : "(null)";\n'
+              '            o += snprintf(out + o, (size_t)(500 - o), "%s", s);\n'
+              '        } else if (sp == \'d\' || sp == \'i\') {\n'
+              '            o += snprintf(out + o, (size_t)(500 - o), "%d", (int32_t)v);\n'
+              '        } else if (sp == \'u\') {\n'
+              '            o += snprintf(out + o, (size_t)(500 - o), "%u", v);\n'
+              '        } else if (sp == \'x\' || sp == \'X\' || sp == \'p\') {\n'
+              '            o += snprintf(out + o, (size_t)(500 - o), "0x%x", v);\n'
+              '        } else if (sp == \'c\') {\n'
+              '            out[o++] = (char)v;\n'
+              '        } else {\n'
+              '            o += snprintf(out + o, (size_t)(500 - o), "[%%%c=%#x]", sp ? sp : \'?\', v);\n'
+              '        }\n'
+              '    }\n'
+              '    out[o] = 0;\n'
+              '    tl_log_line("a32: %s: %s", t, out);\n'
+              '    return o;\n'
+              '}')
+
+          # 3. Log any stubbed import called at runtime, plus abnormal exits in a32_call_inner
+          patch(arm,
+              '        void *h = Gimp_fn[idx];\n'
+              '        if (h && h != wrap_abort) CPU.r[0] = ((imp4)h)(r0, r1, r2, r3);\n'
+              '        else tl_log_line("a32: import %s unhooked", nm);',
+              '        static uint8_t Gstub_seen[MAX_IMP];\n'
+              '        void *h = Gimp_fn[idx];\n'
+              '        if (h == (void *)(uintptr_t)wrap_ok && !Gstub_seen[idx]) {\n'
+              '            Gstub_seen[idx] = 1;\n'
+              '            tl_log_line("a32: STUB CALLED -> %s(0x%x, 0x%x, 0x%x)", nm, r0, r1, r2);\n'
+              '        }\n'
+              '        if (h && h != wrap_abort) CPU.r[0] = ((imp4)h)(r0, r1, r2, r3);\n'
+              '        else tl_log_line("a32: import %s unhooked", nm);')
+
+          patch(arm,
+              '    for (int n = 0; n < 200000000; n++) {\n'
+              '        if (!exec_one()) break;\n'
+              '        if (CPU.r[R_PC] == SENTINEL) break;\n'
+              '    }',
+              '    int n = 0;\n'
+              '    for (n = 0; n < 200000000; n++) {\n'
+              '        if (!exec_one()) {\n'
+              '            static int ab_cnt = 0;\n'
+              '            if (ab_cnt++ < 15) tl_log_line("a32: ABORT pc=%#x lr=%#x r0=%#x r1=%#x steps=%d gunk=%d", CPU.r[R_PC], CPU.r[R_LR], CPU.r[0], CPU.r[1], n, Gunk);\n'
+              '            break;\n'
+              '        }\n'
+              '        if (CPU.r[R_PC] == SENTINEL) break;\n'
+              '    }\n'
+              '    if (n == 200000000) tl_log_line("a32: STEP LIMIT pc=%#x lr=%#x", CPU.r[R_PC], CPU.r[R_LR]);')
+
+          # 4. Add mmap, setjmp/longjmp, time, sscanf, opendir/readdir/closedir, memmem, basename
           extra_wrappers = """
           static uint32_t load8(uint32_t a);
           static void store32(uint32_t a, uint32_t v);
@@ -292,6 +366,45 @@ jobs:
               for (int i = 0; i < 12; i++) h[i] = host(ptrs[i]);
               return (uint32_t)sscanf(s, f, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11]);
           }
+          static uint32_t wrap_opendir(uint32_t p, uint32_t a1, uint32_t a2, uint32_t a3)
+          { (void)a1; (void)a2; (void)a3; const char *s = (const char *)host(p); DIR *d = s ? opendir(s) : NULL; return d ? tl_a32_intern_host(d) : 0; }
+          static uint32_t G_dirent_buf;
+          static uint32_t wrap_readdir(uint32_t dh, uint32_t a1, uint32_t a2, uint32_t a3)
+          {
+              (void)a1; (void)a2; (void)a3;
+              DIR *d = (DIR *)tl_a32_hostptr(dh);
+              if (!d) return 0;
+              struct dirent *e = readdir(d);
+              if (!e) return 0;
+              if (!G_dirent_buf) G_dirent_buf = tl_a32_alloc(300);
+              uint8_t *dst = host(G_dirent_buf);
+              if (!dst) return 0;
+              memset(dst, 0, 280);
+              uint64_t ino = (uint64_t)e->d_ino; memcpy(dst, &ino, 8);
+              uint16_t rl = 280; memcpy(dst + 16, &rl, 2);
+              dst[18] = e->d_type;
+              strncpy((char *)(dst + 19), e->d_name, 255);
+              return G_dirent_buf;
+          }
+          static uint32_t wrap_closedir(uint32_t dh, uint32_t a1, uint32_t a2, uint32_t a3)
+          { (void)a1; (void)a2; (void)a3; DIR *d = (DIR *)tl_a32_hostptr(dh); return d ? (uint32_t)closedir(d) : 0; }
+          static uint32_t wrap_memmem(uint32_t h_va, uint32_t hl, uint32_t n_va, uint32_t nl)
+          {
+              const uint8_t *h = host(h_va), *n = host(n_va);
+              if (!h || !n) return 0;
+              if (!nl) return h_va;
+              if (nl > hl) return 0;
+              for (uint32_t i = 0; i <= hl - nl; i++) if (!memcmp(h + i, n, nl)) return h_va + i;
+              return 0;
+          }
+          static uint32_t wrap_basename(uint32_t p, uint32_t a1, uint32_t a2, uint32_t a3)
+          {
+              (void)a1; (void)a2; (void)a3;
+              const char *s = (const char *)host(p);
+              if (!s) return 0;
+              const char *sl = strrchr(s, '/');
+              return sl ? p + (uint32_t)(sl - s) + 1u : p;
+          }
           static uint32_t wrap_setvbuf(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
           { (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
           static uint32_t wrap_setlocale(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
@@ -325,6 +438,11 @@ jobs:
               '    intern_imp("strerror", (void *)(uintptr_t)wrap_strerror, 0);\n'
               '    intern_imp("strtok_r", (void *)(uintptr_t)wrap_strtok_r, 0);\n'
               '    intern_imp("sscanf", (void *)(uintptr_t)wrap_sscanf, 0);\n'
+              '    intern_imp("opendir", (void *)(uintptr_t)wrap_opendir, 0);\n'
+              '    intern_imp("readdir", (void *)(uintptr_t)wrap_readdir, 0);\n'
+              '    intern_imp("closedir", (void *)(uintptr_t)wrap_closedir, 0);\n'
+              '    intern_imp("memmem", (void *)(uintptr_t)wrap_memmem, 0);\n'
+              '    intern_imp("basename", (void *)(uintptr_t)wrap_basename, 0);\n'
               '    intern_imp("setvbuf", (void *)(uintptr_t)wrap_setvbuf, 0);\n'
               '    intern_imp("setlocale", (void *)(uintptr_t)wrap_setlocale, 0);\n'
               '    intern_imp("fsync", (void *)(uintptr_t)wrap_fsync, 0);\n'
