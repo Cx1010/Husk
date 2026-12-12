@@ -6,60 +6,101 @@ on:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select newest Xcode and install minimal tools
+      - name: Select Xcode 26.3 & install build tools
         run: |
-          NEWEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
-          echo "Using Xcode: $NEWEST_XCODE"
-          sudo xcode-select -s "$NEWEST_XCODE/Contents/Developer"
-          xcodebuild -version
+          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
           brew install xcodegen qemu
           rustup target add aarch64-apple-ios
 
-      - name: Stage prebuilt libraries from official Husk 3.4 release
+      - name: Stage prebuilt libraries & assets from Husk 3.4 IPA
         run: |
+          set -euo pipefail
           curl -fL "https://github.com/Leviidev/Husk/releases/download/3.4/Husk.ipa" -o /tmp/Husk34.ipa
+          rm -rf /tmp/husk34 && mkdir -p /tmp/husk34
           unzip -q /tmp/Husk34.ipa -d /tmp/husk34
           APP="/tmp/husk34/Payload/Husk.app"
-          mkdir -p build/ios-arm64/lib build/ios-arm64/sysroot/lib guests/phase0 third_party/build/qemu-10.0.12-utm/pc-bios
+
+          mkdir -p build/ios-arm64/lib build/ios-arm64/sysroot/lib \
+                   build/android-system build/java-runtime \
+                   guests/phase0 third_party/build/qemu-10.0.12-utm/pc-bios
 
           cp "$APP/Frameworks/libqemu-aarch64-softmmu.dylib" build/ios-arm64/lib/
           cp "$APP/Frameworks/libANGLE-shared.dylib" build/ios-arm64/sysroot/lib/
           cp "$APP/Frameworks/libhuskps4.dylib" build/ios-arm64/lib/
+          cp -R "$APP/Frameworks/MoltenVK.framework" build/ios-arm64/lib/
 
-          if [ -d "$APP/Frameworks/MoltenVK.framework" ]; then
-            xcodebuild -create-xcframework \
-              -framework "$APP/Frameworks/MoltenVK.framework" \
-              -output build/ios-arm64/lib/MoltenVK.xcframework
-          fi
-
-          [ -d "$APP/java-runtime" ] && rsync -a "$APP/java-runtime/" build/java-runtime/
-          [ -d "$APP/android-system" ] && rsync -a "$APP/android-system/" build/android-system/
           cp "$APP/vmlinuz-virt" "$APP/initramfs-virt" guests/phase0/
-          [ -d "$APP/pc-bios" ] && cp -r "$APP/pc-bios/"* third_party/build/qemu-10.0.12-utm/pc-bios/
-          [ -f "$APP/edk2-aarch64-code.fd" ] && bzip2 -c "$APP/edk2-aarch64-code.fd" > third_party/build/qemu-10.0.12-utm/pc-bios/edk2-aarch64-code.fd.bz2
+          cp -R "$APP/pc-bios/"* third_party/build/qemu-10.0.12-utm/pc-bios/ 2>/dev/null || true
+          bzip2 -c "$APP/edk2-aarch64-code.fd" > third_party/build/qemu-10.0.12-utm/pc-bios/edk2-aarch64-code.fd.bz2
+          cp -R "$APP/android-system/"* build/android-system/
+          cp -R "$APP/java-runtime/"* build/java-runtime/
 
-      - name: Skip iOS 26-only HuskJITHelper and build Husk.tipa
+      - name: Patch Xcode 26.3 compatibility & build Husk.tipa
         run: |
-          python3 - << 'EOF'
-          p = "src/app/project.yml"
-          s = open(p).read()
-          s = s.replace("      - target: HuskJITHelper\n", "")
-          open(p, "w").write(s)
-          EOF
-          chmod +x scripts/*.sh
+          set -euo pipefail
+          python3 - << 'PY'
+          def patch(path, old, new):
+              with open(path, "r", encoding="utf-8") as f:
+                  s = f.read()
+              assert old in s, f"Anchor not found in {path}"
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(s.replace(old, new, 1))
+
+          # 1. Remove iOS 26-only HuskJITHelper & point MoltenVK to extracted .framework
+          patch("src/app/project.yml", "      - target: HuskJITHelper\n", "")
+          patch("src/app/project.yml",
+                "../../build/ios-arm64/lib/MoltenVK.xcframework",
+                "../../build/ios-arm64/lib/MoltenVK.framework")
+
+          # 2. Fix 3 Swift 6.2 / iOS 15 compatibility errors on Xcode 26.3
+          patch("src/app/Husk/ApkMetadata.swift",
+                "let best = found.first { $0.locale == 0 } ?? found[0]",
+                "guard let best = found.first(where: { $0.locale == 0 }) ?? found.first else { return nil }")
+
+          patch("src/app/Husk/HuskBridgeFS.swift",
+                '        let script = "for p in " + safe.joined(separator: " ") + "; do "\n'
+                '                   + "echo \\"#P $p\\"; "\n'
+                '                   + "dumpsys package \\"$p\\" 2>/dev/null | grep -E "\n'
+                '                   + "\\"versionName=|primaryCpuAbi=|categoryHint=|appCategory=\\" | head -8; "\n'
+                '                   + "echo \\"#K\\"; "\n'
+                '                   + "pm path \\"$p\\" 2>/dev/null | sed \'s/^package://\' | "\n'
+                '                   + "while read a; do stat -c %s \\"$a\\" 2>/dev/null; done; done"',
+                '        let script = [\n'
+                '            "for p in ", safe.joined(separator: " "), "; do ",\n'
+                '            "echo \\"#P $p\\"; ",\n'
+                '            "dumpsys package \\"$p\\" 2>/dev/null | grep -E ",\n'
+                '            "\\"versionName=|primaryCpuAbi=|categoryHint=|appCategory=\\" | head -8; ",\n'
+                '            "echo \\"#K\\"; ",\n'
+                '            "pm path \\"$p\\" 2>/dev/null | sed \'s/^package://\' | ",\n'
+                '            "while read a; do stat -c %s \\"$a\\" 2>/dev/null; done; done"\n'
+                '        ].joined()')
+
+          patch("src/app/Husk/HuskBridgeFS.swift",
+                "let line = raw.trimmingCharacters(in: .whitespaces)",
+                "let line = String(raw).trimmingCharacters(in: CharacterSet.whitespaces)")
+
+          patch("src/app/Husk/ProfileView.swift",
+                "                if account.signedIn {\n"
+                "                    ToolbarItem(placement: .primaryAction) {",
+                "                ToolbarItem(placement: .primaryAction) {\n"
+                "                    if account.signedIn {")
+          PY
+
+          chmod +x scripts/build_rppairing_ios.sh scripts/package_ipa.sh
           ./scripts/build_rppairing_ios.sh
-          ./scripts/package_ipa.sh --trollstore build/Husk.tipa
-          ./scripts/package_ipa.sh build/Husk.ipa
+          mkdir -p out
+          ./scripts/package_ipa.sh --trollstore out/Husk.tipa
+          ./scripts/package_ipa.sh out/Husk.ipa
 
       - name: Upload Husk.tipa and Husk.ipa
         uses: actions/upload-artifact@v4
         with:
           name: Husk-ARM32-Mod
           path: |
-            build/Husk.tipa
-            build/Husk.ipa
+            out/Husk.tipa
+            out/Husk.ipa
