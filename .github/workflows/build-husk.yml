@@ -21,7 +21,7 @@ jobs:
           brew install meson ninja pkg-config xcodegen qemu cmake autoconf automake libtool gettext glib
           rustup target add aarch64-apple-ios
 
-      - name: Patch WebKit ANGLE unsupported clang flag
+      - name: Patch WebKit ANGLE flags
         run: |
           python3 - << 'EOF'
           p = "scripts/build_angle_ios.sh"
@@ -29,7 +29,9 @@ jobs:
           anchor = 'cd "$WK/Source/ThirdParty/ANGLE"'
           fix = 'find "$WK/Configurations" "$WK/Source/ThirdParty/ANGLE" -type f \\( -name "*.xcconfig" -o -name "*.pbxproj" \\) -exec sed -i "" "s/-fno-strict-bool=truncate//g" {} + || true\n' + anchor
           assert anchor in s
-          open(p, "w").write(s.replace(anchor, fix, 1))
+          s = s.replace(anchor, fix, 1)
+          s = s.replace('-Wno-unguarded-availability-new', '-Wno-unguarded-availability-new -Wno-error -Wno-thread-safety -Wno-unknown-warning-option')
+          open(p, "w").write(s)
           EOF
 
       - name: Build Husk IPA and TrollStore TIPA
