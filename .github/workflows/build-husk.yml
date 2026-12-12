@@ -45,7 +45,6 @@ jobs:
       - name: Restore Husk 3.4 UI, apply ARM32 Round-2 fixes & build Husk.tipa
         run: |
           set -euo pipefail
-          # Preserve uploaded upgraded ARM32 translator, then checkout exact Husk 3.4 UI
           if [ -f src/translation-layer-next/husk_tl_arm32.c ]; then
             cp src/translation-layer-next/husk_tl_arm32.c /tmp/my-arm32.c
           else
@@ -63,46 +62,45 @@ jobs:
               with open(path, "w", encoding="utf-8") as f:
                   f.write(s.replace(old, new, 1))
 
-          # === A. ARM32 Round-2 Fixes (JavaVM AttachCurrentThread, LuaJIT mmap, JNI *V/*A, setjmp/sscanf/time) ===
           arm = "src/translation-layer-next/husk-tl-arm32.c"
 
           patch(arm,
-              """        uint32_t vmfn = JNI_VM_GETENV;
-        uint32_t *ve = (uint32_t *)host(vvt + 4 * 6); /* GetEnv is index 6 on JavaVM */
-        if (ve) *ve = vmfn;""",
-              """        uint32_t vmfn = JNI_VM_GETENV;
-        uint32_t vmnop = JNI_IMP_BASE + 513u * IMP_SLOT;
-        uint32_t *ve3 = (uint32_t *)host(vvt + 4 * 3); /* DestroyJavaVM */
-        uint32_t *ve4 = (uint32_t *)host(vvt + 4 * 4); /* AttachCurrentThread */
-        uint32_t *ve5 = (uint32_t *)host(vvt + 4 * 5); /* DetachCurrentThread */
-        uint32_t *ve6 = (uint32_t *)host(vvt + 4 * 6); /* GetEnv */
-        uint32_t *ve7 = (uint32_t *)host(vvt + 4 * 7); /* AttachCurrentThreadAsDaemon */
-        if (ve3) *ve3 = vmnop;
-        if (ve4) *ve4 = vmfn;
-        if (ve5) *ve5 = vmnop;
-        if (ve6) *ve6 = vmfn;
-        if (ve7) *ve7 = vmfn;""")
+              '        uint32_t vmfn = JNI_VM_GETENV;\n'
+              '        uint32_t *ve = (uint32_t *)host(vvt + 4 * 6); /* GetEnv is index 6 on JavaVM */\n'
+              '        if (ve) *ve = vmfn;',
+              '        uint32_t vmfn = JNI_VM_GETENV;\n'
+              '        uint32_t vmnop = JNI_IMP_BASE + 513u * IMP_SLOT;\n'
+              '        uint32_t *ve3 = (uint32_t *)host(vvt + 4 * 3);\n'
+              '        uint32_t *ve4 = (uint32_t *)host(vvt + 4 * 4);\n'
+              '        uint32_t *ve5 = (uint32_t *)host(vvt + 4 * 5);\n'
+              '        uint32_t *ve6 = (uint32_t *)host(vvt + 4 * 6);\n'
+              '        uint32_t *ve7 = (uint32_t *)host(vvt + 4 * 7);\n'
+              '        if (ve3) *ve3 = vmnop;\n'
+              '        if (ve4) *ve4 = vmfn;\n'
+              '        if (ve5) *ve5 = vmnop;\n'
+              '        if (ve6) *ve6 = vmfn;\n'
+              '        if (ve7) *ve7 = vmfn;')
 
           patch(arm,
-              """    if (pc == JNI_VM_GETENV) {
-        uint32_t *out = (uint32_t *)host(CPU.r[1]);
-        if (out) *out = JNI_ENV;
-        CPU.r[0] = 0;
-        return_to_lr();
-        return;
-    }""",
-              """    if (pc == JNI_VM_GETENV) {
-        uint32_t *out = (uint32_t *)host(CPU.r[1]);
-        if (out) *out = JNI_ENV;
-        CPU.r[0] = 0;
-        return_to_lr();
-        return;
-    }
-    if (pc == JNI_IMP_BASE + 513u * IMP_SLOT) {
-        CPU.r[0] = 0;
-        return_to_lr();
-        return;
-    }""")
+              '    if (pc == JNI_VM_GETENV) {\n'
+              '        uint32_t *out = (uint32_t *)host(CPU.r[1]);\n'
+              '        if (out) *out = JNI_ENV;\n'
+              '        CPU.r[0] = 0;\n'
+              '        return_to_lr();\n'
+              '        return;\n'
+              '    }',
+              '    if (pc == JNI_VM_GETENV) {\n'
+              '        uint32_t *out = (uint32_t *)host(CPU.r[1]);\n'
+              '        if (out) *out = JNI_ENV;\n'
+              '        CPU.r[0] = 0;\n'
+              '        return_to_lr();\n'
+              '        return;\n'
+              '    }\n'
+              '    if (pc == JNI_IMP_BASE + 513u * IMP_SLOT) {\n'
+              '        CPU.r[0] = 0;\n'
+              '        return_to_lr();\n'
+              '        return;\n'
+              '    }')
 
           extra_wrappers = """
           static uint32_t load8(uint32_t a);
@@ -379,29 +377,28 @@ jobs:
           """
           patch(arm, "static uint32_t jcall(int id, uint32_t *a)", jni_v_code + "\nstatic uint32_t jcall(int id, uint32_t *a)")
           patch(arm,
-              """    case J_CallObjectMethod:
-    case J_CallBooleanMethod:
-    case J_CallIntMethod:
-    case J_CallVoidMethod:
-        return jni_invoke(0, a);
-    case J_CallStaticObjectMethod:
-    case J_CallStaticIntMethod:
-    case J_CallStaticVoidMethod:
-        return jni_invoke(2, a);""",
-              """    case 34: case 37: case 40: case 43: case 46: case 49: case 52: case 55: case 58: case 61:
-        return jni_invoke(0, a);
-    case 35: case 38: case 41: case 44: case 47: case 50: case 53: case 56: case 59: case 62:
-        return jni_invoke_v(0, a);
-    case 36: case 39: case 42: case 45: case 48: case 51: case 54: case 57: case 60: case 63:
-        return jni_invoke_a(0, a);
-    case 114: case 117: case 120: case 123: case 126: case 129: case 132: case 135: case 138: case 141:
-        return jni_invoke(2, a);
-    case 115: case 118: case 121: case 124: case 127: case 130: case 133: case 136: case 139: case 142:
-        return jni_invoke_v(2, a);
-    case 116: case 119: case 122: case 125: case 128: case 131: case 134: case 137: case 140: case 143:
-        return jni_invoke_a(2, a);""")
+              '    case J_CallObjectMethod:\n'
+              '    case J_CallBooleanMethod:\n'
+              '    case J_CallIntMethod:\n'
+              '    case J_CallVoidMethod:\n'
+              '        return jni_invoke(0, a);\n'
+              '    case J_CallStaticObjectMethod:\n'
+              '    case J_CallStaticIntMethod:\n'
+              '    case J_CallStaticVoidMethod:\n'
+              '        return jni_invoke(2, a);',
+              '    case 34: case 37: case 40: case 43: case 46: case 49: case 52: case 55: case 58: case 61:\n'
+              '        return jni_invoke(0, a);\n'
+              '    case 35: case 38: case 41: case 44: case 47: case 50: case 53: case 56: case 59: case 62:\n'
+              '        return jni_invoke_v(0, a);\n'
+              '    case 36: case 39: case 42: case 45: case 48: case 51: case 54: case 57: case 60: case 63:\n'
+              '        return jni_invoke_a(0, a);\n'
+              '    case 114: case 117: case 120: case 123: case 126: case 129: case 132: case 135: case 138: case 141:\n'
+              '        return jni_invoke(2, a);\n'
+              '    case 115: case 118: case 121: case 124: case 127: case 130: case 133: case 136: case 139: case 142:\n'
+              '        return jni_invoke_v(2, a);\n'
+              '    case 116: case 119: case 122: case 125: case 128: case 131: case 134: case 137: case 140: case 143:\n'
+              '        return jni_invoke_a(2, a);')
 
-          # === B. Xcode 26.3 / iOS 15 compatibility patches ===
           patch("src/app/project.yml", "      - target: HuskJITHelper\n", "")
           patch("src/app/project.yml",
                 "../../build/ios-arm64/lib/MoltenVK.xcframework",
