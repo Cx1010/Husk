@@ -43,8 +43,14 @@ jobs:
           [ -d "$APP/pc-bios" ] && cp -r "$APP/pc-bios/"* third_party/build/qemu-10.0.12-utm/pc-bios/
           [ -f "$APP/edk2-aarch64-code.fd" ] && bzip2 -c "$APP/edk2-aarch64-code.fd" > third_party/build/qemu-10.0.12-utm/pc-bios/edk2-aarch64-code.fd.bz2
 
-      - name: Build rppairing and package Husk.tipa
+      - name: Skip iOS 26-only HuskJITHelper and build Husk.tipa
         run: |
+          python3 - << 'EOF'
+          p = "src/app/project.yml"
+          s = open(p).read()
+          s = s.replace("      - target: HuskJITHelper\n", "")
+          open(p, "w").write(s)
+          EOF
           chmod +x scripts/*.sh
           ./scripts/build_rppairing_ios.sh
           ./scripts/package_ipa.sh --trollstore build/Husk.tipa
