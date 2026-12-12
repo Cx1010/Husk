@@ -6,38 +6,49 @@ on:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 120
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select newest Xcode and install dependencies
+      - name: Select newest Xcode and install minimal tools
         run: |
           NEWEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
           echo "Using Xcode: $NEWEST_XCODE"
           sudo xcode-select -s "$NEWEST_XCODE/Contents/Developer"
           xcodebuild -version
-          brew update
-          brew install meson ninja pkg-config xcodegen qemu cmake autoconf automake libtool gettext glib
+          brew install xcodegen qemu
           rustup target add aarch64-apple-ios
 
-      - name: Patch WebKit ANGLE flags
+      - name: Stage prebuilt libraries from official Husk 3.4 release
         run: |
-          python3 - << 'EOF'
-          p = "scripts/build_angle_ios.sh"
-          s = open(p).read()
-          anchor = 'cd "$WK/Source/ThirdParty/ANGLE"'
-          fix = 'find "$WK/Configurations" "$WK/Source/ThirdParty/ANGLE" -type f \\( -name "*.xcconfig" -o -name "*.pbxproj" \\) -exec sed -i "" "s/-fno-strict-bool=truncate//g" {} + || true\n' + anchor
-          assert anchor in s
-          s = s.replace(anchor, fix, 1)
-          s = s.replace('-Wno-unguarded-availability-new', '-Wno-unguarded-availability-new -Wno-error -Wno-thread-safety -Wno-unknown-warning-option')
-          open(p, "w").write(s)
-          EOF
+          curl -fL "https://github.com/Leviidev/Husk/releases/download/3.4/Husk.ipa" -o /tmp/Husk34.ipa
+          unzip -q /tmp/Husk34.ipa -d /tmp/husk34
+          APP="/tmp/husk34/Payload/Husk.app"
+          mkdir -p build/ios-arm64/lib build/ios-arm64/sysroot/lib guests/phase0 third_party/build/qemu-10.0.12-utm/pc-bios
 
-      - name: Build Husk IPA and TrollStore TIPA
+          cp "$APP/Frameworks/libqemu-aarch64-softmmu.dylib" build/ios-arm64/lib/
+          cp "$APP/Frameworks/libANGLE-shared.dylib" build/ios-arm64/sysroot/lib/
+          cp "$APP/Frameworks/libhuskps4.dylib" build/ios-arm64/lib/
+
+          if [ -d "$APP/Frameworks/MoltenVK.framework" ]; then
+            xcodebuild -create-xcframework \
+              -framework "$APP/Frameworks/MoltenVK.framework" \
+              -output build/ios-arm64/lib/MoltenVK.xcframework
+          fi
+
+          [ -d "$APP/java-runtime" ] && rsync -a "$APP/java-runtime/" build/java-runtime/
+          [ -d "$APP/android-system" ] && rsync -a "$APP/android-system/" build/android-system/
+          cp "$APP/vmlinuz-virt" "$APP/initramfs-virt" guests/phase0/
+          [ -d "$APP/pc-bios" ] && cp -r "$APP/pc-bios/"* third_party/build/qemu-10.0.12-utm/pc-bios/
+          [ -f "$APP/edk2-aarch64-code.fd" ] && bzip2 -c "$APP/edk2-aarch64-code.fd" > third_party/build/qemu-10.0.12-utm/pc-bios/edk2-aarch64-code.fd.bz2
+
+      - name: Build rppairing and package Husk.tipa
         run: |
           chmod +x scripts/*.sh
-          ./scripts/ci_build.sh build/Husk.ipa
+          ./scripts/build_rppairing_ios.sh
+          ./scripts/package_ipa.sh --trollstore build/Husk.tipa
+          ./scripts/package_ipa.sh build/Husk.ipa
 
       - name: Upload Husk.tipa and Husk.ipa
         uses: actions/upload-artifact@v4
