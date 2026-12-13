@@ -42,7 +42,7 @@ jobs:
           cp -R "$APP/android-system/"* build/android-system/
           cp -R "$APP/java-runtime/"* build/java-runtime/
 
-      - name: Restore Husk 3.4 UI, apply ARM32 Round-7 Bionic _ctype_ pointer fix + ZIP/Lua return trace & build Husk.tipa
+      - name: Restore Husk 3.4 UI, apply ARM32 Round-8 CPU shift/flags fix & build Husk.tipa
         run: |
           set -euo pipefail
           if [ -f src/translation-layer-next/husk_tl_arm32.c ]; then
@@ -849,6 +849,217 @@ jobs:
               '    long rc = fp ? ftell(fp) : -1;\n'
               '    static int ftl_n = 0; if (ftl_n++ < 10) tl_log_line("a32: ftell() -> %ld", rc);\n'
               '    return (uint32_t)rc;')
+
+          # 16. CRITICAL CPU EMULATOR FIXES:
+          #   (a) Register-specified LSR/ASR/ROR by 0 MUST return val unchanged (not LSR #32 = 0 / RRX)!
+          #       Previously broke LuaJIT lua_type(L, -1) on every Lua function (returning LUA_TNIL instead of LUA_TFUNCTION),
+          #       causing CCLuaStack::lua_execute to skip lua_pcall 100% of the time!
+          #   (b) Thumb-1 LSLS/LSRS/ASRS/RORS must update CPSR C flag; ADCS/SBCS/NEGS must update C and V flags!
+          #   (c) ARM ADC/SBC/RSC must include carry-in in C/V flags; MOVW/MOVT must precede DP; LDM writeback skips rn in list.
+          patch(arm,
+              'static uint32_t shift_reg(uint32_t val, int type, unsigned amt, int *carry)\n'
+              '{\n'
+              '    switch (type & 3) {\n'
+              '    case 0: /* LSL */\n'
+              '        if (amt == 0) return val;\n'
+              '        if (amt < 32) { if (carry) *carry = (val >> (32 - amt)) & 1; return val << amt; }\n'
+              '        if (carry) *carry = amt == 32 ? (val & 1) : 0; return 0;\n'
+              '    case 1: /* LSR */\n'
+              '        if (amt == 0) amt = 32;\n'
+              '        if (amt < 32) { if (carry) *carry = (val >> (amt - 1)) & 1; return val >> amt; }\n'
+              '        if (carry) *carry = amt == 32 ? (int)(val >> 31) : 0; return 0;\n'
+              '    case 2: /* ASR */\n'
+              '        if (amt == 0) amt = 32;\n'
+              '        if (amt >= 32) { if (carry) *carry = (int)(val >> 31); return (int32_t)val < 0 ? 0xFFFFFFFFu : 0; }\n'
+              '        if (carry) *carry = (val >> (amt - 1)) & 1; return (uint32_t)((int32_t)val >> amt);\n'
+              '    default:\n'
+              '        if (amt == 0) { if (carry) *carry = val & 1; return ((CPU.cpsr >> 29) & 1) << 31 | (val >> 1); }\n'
+              '        if (carry) *carry = (val >> (amt - 1)) & 1; return ror32(val, amt);\n'
+              '    }\n'
+              '}',
+              'static uint32_t shift_reg(uint32_t val, int type, unsigned amt, int *carry)\n'
+              '{\n'
+              '    switch (type & 3) {\n'
+              '    case 0: /* LSL */\n'
+              '        if (amt == 0) return val;\n'
+              '        if (amt < 32) { if (carry) *carry = (val >> (32 - amt)) & 1; return val << amt; }\n'
+              '        if (carry) *carry = amt == 32 ? (val & 1) : 0; return 0;\n'
+              '    case 1: /* LSR */\n'
+              '        if (amt == 0) amt = 32;\n'
+              '        if (amt < 32) { if (carry) *carry = (val >> (amt - 1)) & 1; return val >> amt; }\n'
+              '        if (carry) *carry = amt == 32 ? (int)(val >> 31) : 0; return 0;\n'
+              '    case 2: /* ASR */\n'
+              '        if (amt == 0) amt = 32;\n'
+              '        if (amt >= 32) { if (carry) *carry = (int)(val >> 31); return (int32_t)val < 0 ? 0xFFFFFFFFu : 0; }\n'
+              '        if (carry) *carry = (val >> (amt - 1)) & 1; return (uint32_t)((int32_t)val >> amt);\n'
+              '    default:\n'
+              '        if (amt == 0) { if (carry) *carry = val & 1; return ((CPU.cpsr >> 29) & 1) << 31 | (val >> 1); }\n'
+              '        { unsigned n = amt & 31; if (n == 0) { if (carry) *carry = (int)(val >> 31); return val; }\n'
+              '          if (carry) *carry = (val >> (n - 1)) & 1; return ror32(val, n); }\n'
+              '    }\n'
+              '}\n'
+              'static uint32_t shift_reg_reg(uint32_t val, int type, unsigned amt, int *carry)\n'
+              '{\n'
+              '    if (amt == 0) return val;\n'
+              '    return shift_reg(val, type, amt, carry);\n'
+              '}')
+
+          patch(arm,
+              'static void set_nzcv_sub(uint32_t a, uint32_t b, uint32_t r)\n'
+              '{\n'
+              '    uint32_t c = a >= b, v = ((a ^ b) & (a ^ r)) >> 31;\n'
+              '    CPU.cpsr = (CPU.cpsr & 0x0FFFFFFFu) | (r & 0x80000000u) | (r == 0 ? 0x40000000u : 0) | (c << 29) | (v << 28);\n'
+              '}',
+              'static void set_nzcv_sub(uint32_t a, uint32_t b, uint32_t r)\n'
+              '{\n'
+              '    uint32_t c = a >= b, v = ((a ^ b) & (a ^ r)) >> 31;\n'
+              '    CPU.cpsr = (CPU.cpsr & 0x0FFFFFFFu) | (r & 0x80000000u) | (r == 0 ? 0x40000000u : 0) | (c << 29) | (v << 28);\n'
+              '}\n'
+              'static void set_nzcv_adc(uint32_t a, uint32_t b, uint32_t cin, uint32_t r)\n'
+              '{\n'
+              '    uint32_t c = (uint32_t)(((uint64_t)a + (uint64_t)b + (uint64_t)cin) >> 32);\n'
+              '    uint32_t v = (~(a ^ b) & (a ^ r)) >> 31;\n'
+              '    CPU.cpsr = (CPU.cpsr & 0x0FFFFFFFu) | (r & 0x80000000u) | (r == 0 ? 0x40000000u : 0) | (c << 29) | (v << 28);\n'
+              '}\n'
+              'static void set_nzcv_sbc(uint32_t a, uint32_t b, uint32_t cin, uint32_t r)\n'
+              '{\n'
+              '    uint32_t c = (uint32_t)(((uint64_t)a + (uint64_t)(~b) + (uint64_t)cin) >> 32);\n'
+              '    uint32_t v = ((a ^ b) & (a ^ r)) >> 31;\n'
+              '    CPU.cpsr = (CPU.cpsr & 0x0FFFFFFFu) | (r & 0x80000000u) | (r == 0 ? 0x40000000u : 0) | (c << 29) | (v << 28);\n'
+              '}')
+
+          patch(arm,
+              '        if (w) CPU.r[rn] = u ? CPU.r[rn] + (uint32_t)n * 4 : CPU.r[rn] - (uint32_t)n * 4;',
+              '        if (w && !(l && (list & (1u << rn)))) CPU.r[rn] = u ? addr + (uint32_t)n * 4 : addr - (uint32_t)n * 4;')
+
+          patch(arm,
+              '    /* data processing */\n'
+              '    if ((insn & 0x0C000000u) == 0) {\n'
+              '        int opc = (insn >> 21) & 15, s = (insn >> 20) & 1, rn = (insn >> 16) & 15, rd = (insn >> 12) & 15;\n'
+              '        int carry = (CPU.cpsr >> 29) & 1;\n'
+              '        uint32_t op2, a = (rn == 15) ? pc_val() : CPU.r[rn];\n'
+              '        if (insn & (1u << 25)) {\n'
+              '            unsigned rot = ((insn >> 8) & 15) * 2;\n'
+              '            op2 = ror32(insn & 0xFF, rot);\n'
+              '            if (rot) carry = (int)(op2 >> 31);\n'
+              '        } else {\n'
+              '            unsigned sh = (insn >> 5) & 3, rm = insn & 15;\n'
+              '            uint32_t val = (rm == 15) ? pc_val() : CPU.r[rm];\n'
+              '            unsigned amt = (insn & (1u << 4)) ? (CPU.r[(insn >> 8) & 15] & 0xFF) : ((insn >> 7) & 31);\n'
+              '            op2 = shift_reg(val, (int)sh, amt, &carry);\n'
+              '        }\n'
+              '        uint32_t r = 0; int logic = 0;\n'
+              '        switch (opc) {\n'
+              '        case 0: r = a & op2; logic = 1; break;\n'
+              '        case 1: r = a ^ op2; logic = 1; break;\n'
+              '        case 2: r = a - op2; if (s) set_nzcv_sub(a, op2, r); break;\n'
+              '        case 3: r = op2 - a; if (s) set_nzcv_sub(op2, a, r); break;\n'
+              '        case 4: r = a + op2; if (s) set_nzcv_add(a, op2, r); break;\n'
+              '        case 5: r = a + op2 + ((CPU.cpsr >> 29) & 1); if (s) set_nzcv_add(a, op2, r); break;\n'
+              '        case 6: r = a - op2 - !((CPU.cpsr >> 29) & 1); if (s) set_nzcv_sub(a, op2, r); break;\n'
+              '        case 7: r = op2 - a - !((CPU.cpsr >> 29) & 1); break;',
+              '    /* movw / movt (must precede data processing!) */\n'
+              '    if ((insn & 0x0FF00000u) == 0x03000000u || (insn & 0x0FF00000u) == 0x03400000u) {\n'
+              '        int rd = (insn >> 12) & 15;\n'
+              '        uint32_t imm = (insn & 0xFFF) | ((insn >> 4) & 0xF000);\n'
+              '        if ((insn & 0x0FF00000u) == 0x03400000u) CPU.r[rd] = (CPU.r[rd] & 0xFFFF) | (imm << 16);\n'
+              '        else CPU.r[rd] = imm;\n'
+              '        return 1;\n'
+              '    }\n'
+              '    /* data processing */\n'
+              '    if ((insn & 0x0C000000u) == 0) {\n'
+              '        int opc = (insn >> 21) & 15, s = (insn >> 20) & 1, rn = (insn >> 16) & 15, rd = (insn >> 12) & 15;\n'
+              '        uint32_t cin = (CPU.cpsr >> 29) & 1;\n'
+              '        int carry = (int)cin;\n'
+              '        uint32_t op2, a = (rn == 15) ? pc_val() : CPU.r[rn];\n'
+              '        if (insn & (1u << 25)) {\n'
+              '            unsigned rot = ((insn >> 8) & 15) * 2;\n'
+              '            op2 = ror32(insn & 0xFF, rot);\n'
+              '            if (rot) carry = (int)(op2 >> 31);\n'
+              '        } else {\n'
+              '            unsigned sh = (insn >> 5) & 3, rm = insn & 15;\n'
+              '            uint32_t val = (rm == 15) ? pc_val() : CPU.r[rm];\n'
+              '            if (insn & (1u << 4)) {\n'
+              '                unsigned amt = CPU.r[(insn >> 8) & 15] & 0xFF;\n'
+              '                op2 = shift_reg_reg(val, (int)sh, amt, &carry);\n'
+              '            } else {\n'
+              '                unsigned amt = (insn >> 7) & 31;\n'
+              '                op2 = shift_reg(val, (int)sh, amt, &carry);\n'
+              '            }\n'
+              '        }\n'
+              '        uint32_t r = 0; int logic = 0;\n'
+              '        switch (opc) {\n'
+              '        case 0: r = a & op2; logic = 1; break;\n'
+              '        case 1: r = a ^ op2; logic = 1; break;\n'
+              '        case 2: r = a - op2; if (s) set_nzcv_sub(a, op2, r); break;\n'
+              '        case 3: r = op2 - a; if (s) set_nzcv_sub(op2, a, r); break;\n'
+              '        case 4: r = a + op2; if (s) set_nzcv_add(a, op2, r); break;\n'
+              '        case 5: r = a + op2 + cin; if (s) set_nzcv_adc(a, op2, cin, r); break;\n'
+              '        case 6: r = a - op2 - !cin; if (s) set_nzcv_sbc(a, op2, cin, r); break;\n'
+              '        case 7: r = op2 - a - !cin; if (s) set_nzcv_sbc(op2, a, cin, r); break;')
+
+          patch(arm,
+              '    if ((h & 0xF800) == 0x0000 || (h & 0xF800) == 0x0800 || (h & 0xF800) == 0x1000) {\n'
+              '        int rd = h & 7, rm = (h >> 3) & 7, amt = (h >> 6) & 31, op = (h >> 11) & 3;\n'
+              '        int c = 0; CPU.r[rd] = shift_reg(CPU.r[rm], op == 0 ? 0 : op == 1 ? 1 : 2, amt ? amt : (op ? 32 : 0), &c);\n'
+              '        set_nz(CPU.r[rd]); return 1;\n'
+              '    }',
+              '    if ((h & 0xF800) == 0x0000 || (h & 0xF800) == 0x0800 || (h & 0xF800) == 0x1000) {\n'
+              '        int rd = h & 7, rm = (h >> 3) & 7, amt = (h >> 6) & 31, op = (h >> 11) & 3;\n'
+              '        int c = (int)((CPU.cpsr >> 29) & 1);\n'
+              '        CPU.r[rd] = shift_reg(CPU.r[rm], op == 0 ? 0 : op == 1 ? 1 : 2, amt ? amt : (op ? 32 : 0), &c);\n'
+              '        set_nz(CPU.r[rd]);\n'
+              '        if (amt || op) CPU.cpsr = (CPU.cpsr & ~(1u << 29)) | ((uint32_t)c << 29);\n'
+              '        return 1;\n'
+              '    }')
+
+          patch(arm,
+              '    if ((h & 0xFC00) == 0x4000) {\n'
+              '        int rd = h & 7, rm = (h >> 3) & 7, op = (h >> 6) & 15;\n'
+              '        uint32_t a = CPU.r[rd], b = CPU.r[rm], r = 0;\n'
+              '        switch (op) {\n'
+              '        case 0: r = a & b; break; case 1: r = a ^ b; break;\n'
+              '        case 2: r = shift_reg(a, 0, b & 0xFF, NULL); break;\n'
+              '        case 3: r = shift_reg(a, 1, b & 0xFF, NULL); break;\n'
+              '        case 4: r = shift_reg(a, 2, b & 0xFF, NULL); break;\n'
+              '        case 5: r = a + b + ((CPU.cpsr >> 29) & 1); break;\n'
+              '        case 6: r = a - b - !((CPU.cpsr >> 29) & 1); break;\n'
+              '        case 7: r = shift_reg(a, 3, b & 0xFF, NULL); break;\n'
+              '        case 8: r = a & b; set_nz(r); return 1;\n'
+              '        case 9: r = -b; break;\n'
+              '        case 10: r = a - b; set_nzcv_sub(a, b, r); return 1;\n'
+              '        case 11: r = a + b; set_nzcv_add(a, b, r); return 1;\n'
+              '        case 12: r = a | b; break; case 13: r = a * b; break;\n'
+              '        case 14: r = a & ~b; break; case 15: r = ~b; break;\n'
+              '        }\n'
+              '        CPU.r[rd] = r; set_nz(r); return 1;\n'
+              '    }',
+              '    if ((h & 0xFC00) == 0x4000) {\n'
+              '        int rd = h & 7, rm = (h >> 3) & 7, op = (h >> 6) & 15;\n'
+              '        uint32_t a = CPU.r[rd], b = CPU.r[rm], r = 0;\n'
+              '        uint32_t cin = (CPU.cpsr >> 29) & 1;\n'
+              '        int c = (int)cin;\n'
+              '        switch (op) {\n'
+              '        case 0: r = a & b; break; case 1: r = a ^ b; break;\n'
+              '        case 2: r = shift_reg_reg(a, 0, b & 0xFF, &c); CPU.r[rd] = r; set_nz(r); CPU.cpsr = (CPU.cpsr & ~(1u << 29)) | ((uint32_t)c << 29); return 1;\n'
+              '        case 3: r = shift_reg_reg(a, 1, b & 0xFF, &c); CPU.r[rd] = r; set_nz(r); CPU.cpsr = (CPU.cpsr & ~(1u << 29)) | ((uint32_t)c << 29); return 1;\n'
+              '        case 4: r = shift_reg_reg(a, 2, b & 0xFF, &c); CPU.r[rd] = r; set_nz(r); CPU.cpsr = (CPU.cpsr & ~(1u << 29)) | ((uint32_t)c << 29); return 1;\n'
+              '        case 5: r = a + b + cin; CPU.r[rd] = r; set_nzcv_adc(a, b, cin, r); return 1;\n'
+              '        case 6: r = a - b - !cin; CPU.r[rd] = r; set_nzcv_sbc(a, b, cin, r); return 1;\n'
+              '        case 7: r = shift_reg_reg(a, 3, b & 0xFF, &c); CPU.r[rd] = r; set_nz(r); CPU.cpsr = (CPU.cpsr & ~(1u << 29)) | ((uint32_t)c << 29); return 1;\n'
+              '        case 8: r = a & b; set_nz(r); return 1;\n'
+              '        case 9: r = 0u - b; CPU.r[rd] = r; set_nzcv_sub(0u, b, r); return 1;\n'
+              '        case 10: r = a - b; set_nzcv_sub(a, b, r); return 1;\n'
+              '        case 11: r = a + b; set_nzcv_add(a, b, r); return 1;\n'
+              '        case 12: r = a | b; break; case 13: r = a * b; break;\n'
+              '        case 14: r = a & ~b; break; case 15: r = ~b; break;\n'
+              '        }\n'
+              '        CPU.r[rd] = r; set_nz(r); return 1;\n'
+              '    }')
+
+          patch(arm,
+              '        if (op == 0) CPU.r[rd] = a + b;',
+              '        if (op == 0) CPU.r[rd] = (rd == 15) ? ((a + b) & ~1u) : (a + b);')
 
           patch("src/app/project.yml", "      - target: HuskJITHelper\n", "")
           patch("src/app/project.yml",
