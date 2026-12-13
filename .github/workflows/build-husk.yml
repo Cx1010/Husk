@@ -42,7 +42,7 @@ jobs:
           cp -R "$APP/android-system/"* build/android-system/
           cp -R "$APP/java-runtime/"* build/java-runtime/
 
-      - name: Restore Husk 3.4 UI, apply ARM32 Round-5 nativeInit(w,h) + stdout + touch fixes & build Husk.tipa
+      - name: Restore Husk 3.4 UI, apply ARM32 Round-6 Lua/ZIP surgical trace & build Husk.tipa
         run: |
           set -euo pipefail
           if [ -f src/translation-layer-next/husk_tl_arm32.c ]; then
@@ -725,6 +725,58 @@ jobs:
               '        }\n'
               '        return 0;\n'
               '    }')
+
+          # 13. Surgical trace on libgame.so ZIP/Lua startup + zlib inflate & stdout/stderr fwrite/fputs
+          patch(arm, "static void seed_imports(void)", "static uint32_t G_game_slide;\nstatic void seed_imports(void)")
+          patch(arm,
+              '    tl_log_line("a32: mapped %s at guest %#x (%u KiB), %d imports", name, base, need / 1024, Gnimp);',
+              '    if (name && strstr(name, "libgame.so")) G_game_slide = M[nM - 1].slide;\n'
+              '    tl_log_line("a32: mapped %s at guest %#x (slide=%#x, %u KiB), %d imports", name, base, M[nM - 1].slide, need / 1024, Gnimp);')
+
+          patch(arm,
+              'static int exec_one(void)\n{\n    uint32_t pc = CPU.r[R_PC];',
+              'static int exec_one(void)\n{\n    uint32_t pc = CPU.r[R_PC];\n'
+              '    if (G_game_slide && pc >= G_game_slide + 0x165208u && pc <= G_game_slide + 0x3d7014u) {\n'
+              '        uint32_t off = pc - G_game_slide;\n'
+              '        static int tr_n = 0;\n'
+              '        if (tr_n < 80) {\n'
+              '            if (off == 0x165208u) { tr_n++; tl_log_line("a32: TR getFileDataFromZip(%s)", host(CPU.r[2]) ? (char *)host(CPU.r[2]) : "?"); }\n'
+              '            else if (off == 0x177848u) { tr_n++; tl_log_line("a32: TR unzLocateFile(%s)", host(CPU.r[1]) ? (char *)host(CPU.r[1]) : "?"); }\n'
+              '            else if (off == 0x177a00u) { tr_n++; tl_log_line("a32: TR unzReadCurrentFile(len=%u)", CPU.r[2]); }\n'
+              '            else if (off == 0x1aa7c4u) { tr_n++; tl_log_line("a32: TR loadChunksFromZIP(%s)", host(CPU.r[1]) ? (char *)host(CPU.r[1]) : "?"); }\n'
+              '            else if (off == 0x1a9c24u) { tr_n++; tl_log_line("a32: TR executeScriptFile(%s)", host(CPU.r[1]) ? (char *)host(CPU.r[1]) : "?"); }\n'
+              '            else if (off == 0x3d7014u) { tr_n++; tl_log_line("a32: TR luaL_loadbuffer(sz=%u, name=%s)", CPU.r[2], host(CPU.r[3]) ? (char *)host(CPU.r[3]) : "?"); }\n'
+              '            else if (off == 0x3ce330u) { tr_n++; tl_log_line("a32: TR lua_pcall(nargs=%d, nres=%d, errf=%d)", (int)CPU.r[1], (int)CPU.r[2], (int)CPU.r[3]); }\n'
+              '            else if (off == 0x3c5070u) { tr_n++; tl_log_line("a32: TR lua_error()!"); }\n'
+              '            else if (off == 0x1af2d4u) { tr_n++; tl_log_line("a32: TR tolua_error(%s)", host(CPU.r[1]) ? (char *)host(CPU.r[1]) : "?"); }\n'
+              '        }\n'
+              '    }')
+
+          patch(arm,
+              '    int rc = inflateInit2(hz, (int)wbits);',
+              '    int rc = inflateInit2(hz, (int)wbits);\n'
+              '    static int infi_n = 0;\n'
+              '    if (rc != Z_OK || infi_n++ < 10) tl_log_line("a32: inflateInit2(wbits=%d) -> %d", (int)wbits, rc);')
+
+          patch(arm,
+              '    int rc = inflate(hz, (int)flush);',
+              '    int rc = inflate(hz, (int)flush);\n'
+              '    static int inf_n = 0;\n'
+              '    if (rc < 0 || inf_n++ < 10) tl_log_line("a32: inflate(in=%u, out=%u) -> rc=%d tot_out=%lu", g->avail_in, g->avail_out, rc, (unsigned long)hz->total_out);')
+
+          patch(arm,
+              '    const void *p = host(ptr); FILE *fp = guest_to_file(st);\n'
+              '    return (p && fp) ? (uint32_t)fwrite(p, sz, nm, fp) : 0;',
+              '    const void *p = host(ptr); FILE *fp = guest_to_file(st);\n'
+              '    if (p && (fp == stdout || fp == stderr)) { static int fw_n = 0; if (fw_n++ < 40) tl_log_line("a32: fwrite_std: %.*s", (int)(sz * nm < 200 ? sz * nm : 200), (const char *)p); }\n'
+              '    return (p && fp) ? (uint32_t)fwrite(p, sz, nm, fp) : 0;')
+
+          patch(arm,
+              '    (void)a; (void)b; const char *p = (const char *)host(s); FILE *fp = guest_to_file(st);\n'
+              '    return (p && fp) ? (uint32_t)fputs(p, fp) : (uint32_t)EOF;',
+              '    (void)a; (void)b; const char *p = (const char *)host(s); FILE *fp = guest_to_file(st);\n'
+              '    if (p && (fp == stdout || fp == stderr)) { static int fp_n = 0; if (fp_n++ < 40) tl_log_line("a32: fputs_std: %s", p); }\n'
+              '    return (p && fp) ? (uint32_t)fputs(p, fp) : (uint32_t)EOF;')
 
           patch("src/app/project.yml", "      - target: HuskJITHelper\n", "")
           patch("src/app/project.yml",
