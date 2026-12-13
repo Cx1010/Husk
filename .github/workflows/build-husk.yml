@@ -42,7 +42,7 @@ jobs:
           cp -R "$APP/android-system/"* build/android-system/
           cp -R "$APP/java-runtime/"* build/java-runtime/
 
-      - name: Restore Husk 3.4 UI, apply ARM32 Round-4 fixes + GL/ETC1/X-Ray & build Husk.tipa
+      - name: Restore Husk 3.4 UI, apply ARM32 Round-5 nativeInit(w,h) + stdout + touch fixes & build Husk.tipa
         run: |
           set -euo pipefail
           if [ -f src/translation-layer-next/husk_tl_arm32.c ]; then
@@ -669,6 +669,61 @@ jobs:
               '        }\n'
               '    } else if (jni_nat_n++ < 30 && m && m->name) {\n'
               '        tl_log_line("a32: JNI_NATIVE %s.%s -> %d", m->cls && m->cls->jc ? m->cls->jc->name : "?", m->name, r);\n'
+              '    }')
+
+          # 10. Fix nativeInit(0, 0) by reading real GL_VIEWPORT surface size before invoking nativeInit
+          patch(arm,
+              '    int32_t r = a32_call_inner(pc, rs[0], rs[1], rs[2], rs[3]);',
+              '    if (m && m->name && !strcmp(m->name, "nativeInit")) {\n'
+              '        int32_t orig_w = (int32_t)rs[2], orig_h = (int32_t)rs[3];\n'
+              '        if (orig_w <= 0 || orig_h <= 0) {\n'
+              '            int32_t vp[4] = {0, 0, 0, 0};\n'
+              '            void (*getiv)(uint32_t, int32_t *) = tl_egl_resolve("glGetIntegerv");\n'
+              '            if (getiv) getiv(0x0BA2u, vp);\n'
+              '            rs[2] = (uint32_t)(vp[2] > 0 ? vp[2] : 780);\n'
+              '            rs[3] = (uint32_t)(vp[3] > 0 ? vp[3] : 1688);\n'
+              '            tl_log_line("a32: nativeInit fixed size (%dx%d -> %ux%u)", orig_w, orig_h, rs[2], rs[3]);\n'
+              '        } else {\n'
+              '            tl_log_line("a32: nativeInit size %dx%d", orig_w, orig_h);\n'
+              '        }\n'
+              '    }\n'
+              '    int32_t r = a32_call_inner(pc, rs[0], rs[1], rs[2], rs[3]);')
+
+          # 11. Route printf / fprintf(stdout|stderr) / vfprintf(stdout|stderr) to tl_log_line so Lua/Cocos messages appear in native-run.log
+          patch(arm,
+              '    int n = a32_format(tmp, sizeof(tmp), (const char *)host(fmt), &va);\n'
+              '    return (uint32_t)n;',
+              '    int n = a32_format(tmp, sizeof(tmp), (const char *)host(fmt), &va);\n'
+              '    static int out_log_n = 0;\n'
+              '    if (n > 0 && out_log_n++ < 80) tl_log_line("a32: stdout: %s", tmp);\n'
+              '    return (uint32_t)n;')
+
+          patch(arm,
+              '    if (fp && fp != stdout && fp != stderr && n > 0) fwrite(tmp, 1, (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1, fp);\n'
+              '    return (uint32_t)n;\n'
+              '}\n'
+              'static uint32_t wrap_vfprintf',
+              '    if (fp && fp != stdout && fp != stderr && n > 0) fwrite(tmp, 1, (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1, fp);\n'
+              '    else if (n > 0) { static int ferr_n = 0; if (ferr_n++ < 80) tl_log_line("a32: stderr: %s", tmp); }\n'
+              '    return (uint32_t)n;\n'
+              '}\n'
+              'static uint32_t wrap_vfprintf')
+
+          # 12. Add JNI GetIntArrayRegion (#203) & GetFloatArrayRegion (#205) and sibling primitive array regions for touch events
+          patch(arm,
+              '    case 200: { /* GetByteArrayRegion */\n'
+              '        jobj *o = from_h(a[1]); uint32_t start = a[2], len = a[3], dst = load32(CPU.r[R_SP]);\n'
+              '        if (o && o->kind == TL_K_PRIM_ARRAY && o->arr.data && host(dst) && start + len <= o->arr.len)\n'
+              '            memcpy(host(dst), (const uint8_t *)o->arr.data + start, len);\n'
+              '        return 0;\n'
+              '    }',
+              '    case 199: case 200: case 201: case 202: case 203: case 204: case 205: case 206: {\n'
+              '        jobj *o = from_h(a[1]); uint32_t start = a[2], len = a[3], dst = load32(CPU.r[R_SP]);\n'
+              '        if (o && o->kind == TL_K_PRIM_ARRAY && o->arr.data && host(dst) && start + len <= o->arr.len) {\n'
+              '            uint32_t esz = o->arr.esz ? o->arr.esz : ((id == 203 || id == 205) ? 4u : (id == 204 || id == 206) ? 8u : (id == 201 || id == 202) ? 2u : 1u);\n'
+              '            memcpy(host(dst), (const uint8_t *)o->arr.data + start * esz, len * esz);\n'
+              '        }\n'
+              '        return 0;\n'
               '    }')
 
           patch("src/app/project.yml", "      - target: HuskJITHelper\n", "")
