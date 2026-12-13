@@ -42,7 +42,7 @@ jobs:
           cp -R "$APP/android-system/"* build/android-system/
           cp -R "$APP/java-runtime/"* build/java-runtime/
 
-      - name: Restore Husk 3.4 UI, apply ARM32 Round-6 Lua/ZIP surgical trace & build Husk.tipa
+      - name: Restore Husk 3.4 UI, apply ARM32 Round-7 Bionic _ctype_ pointer fix + ZIP/Lua return trace & build Husk.tipa
         run: |
           set -euo pipefail
           if [ -f src/translation-layer-next/husk_tl_arm32.c ]; then
@@ -777,6 +777,78 @@ jobs:
               '    (void)a; (void)b; const char *p = (const char *)host(s); FILE *fp = guest_to_file(st);\n'
               '    if (p && (fp == stdout || fp == stderr)) { static int fp_n = 0; if (fp_n++ < 40) tl_log_line("a32: fputs_std: %s", p); }\n'
               '    return (p && fp) ? (uint32_t)fputs(p, fp) : (uint32_t)EOF;')
+
+          # 14. CRITICAL FIX: Android Bionic _ctype_, _tolower_tab_, _toupper_tab_ are POINTER variables (const char *_ctype_), not direct arrays!
+          patch(arm,
+              '        G_ctype_va = ct + 1;\n'
+              '    }\n'
+              '    uint32_t tl = halloc(520);\n'
+              '    if (tl) {\n'
+              '        int16_t *p = (int16_t *)host(tl);\n'
+              '        p[0] = -1;\n'
+              '        for (int i = 0; i < 256; i++) p[i + 1] = (int16_t)tolower(i);\n'
+              '        G_tolower_va = tl + 2;\n'
+              '    }\n'
+              '    uint32_t tu = halloc(520);\n'
+              '    if (tu) {\n'
+              '        int16_t *p = (int16_t *)host(tu);\n'
+              '        p[0] = -1;\n'
+              '        for (int i = 0; i < 256; i++) p[i + 1] = (int16_t)toupper(i);\n'
+              '        G_toupper_va = tu + 2;\n'
+              '    }',
+              '        uint32_t ctp = halloc(8);\n'
+              '        if (ctp) { memcpy(host(ctp), &ct, 4); G_ctype_va = ctp; }\n'
+              '    }\n'
+              '    uint32_t tl = halloc(520);\n'
+              '    if (tl) {\n'
+              '        int16_t *p = (int16_t *)host(tl);\n'
+              '        p[0] = -1;\n'
+              '        for (int i = 0; i < 256; i++) p[i + 1] = (int16_t)tolower(i);\n'
+              '        uint32_t tlp = halloc(8);\n'
+              '        if (tlp) { memcpy(host(tlp), &tl, 4); G_tolower_va = tlp; }\n'
+              '    }\n'
+              '    uint32_t tu = halloc(520);\n'
+              '    if (tu) {\n'
+              '        int16_t *p = (int16_t *)host(tu);\n'
+              '        p[0] = -1;\n'
+              '        for (int i = 0; i < 256; i++) p[i + 1] = (int16_t)toupper(i);\n'
+              '        uint32_t tup = halloc(8);\n'
+              '        if (tup) { memcpy(host(tup), &tu, 4); G_toupper_va = tup; }\n'
+              '    }')
+
+          # 15. Trace luaL_loadbuffer text + return code, unzOpen return value, and fseek/ftell first calls
+          patch(arm,
+              '            else if (off == 0x3d7014u) { tr_n++; tl_log_line("a32: TR luaL_loadbuffer(sz=%u, name=%s)", CPU.r[2], host(CPU.r[3]) ? (char *)host(CPU.r[3]) : "?"); }',
+              '            else if (off == 0x177718u) { tr_n++; G_unz_lr = CPU.r[R_LR] & ~1u; tl_log_line("a32: TR unzOpen(%s)", host(CPU.r[0]) ? (char *)host(CPU.r[0]) : "?"); }\n'
+              '            else if (off == 0x1aa420u) { tr_n++; tl_log_line("a32: TR lua_execute(nargs=%d)", (int)CPU.r[1]); }\n'
+              '            else if (off == 0x3d7014u) {\n'
+              '                tr_n++; G_lb_lr = CPU.r[R_LR] & ~1u;\n'
+              '                const char *b = (const char *)host(CPU.r[1]);\n'
+              '                int is_bc = (b && (uint8_t)b[0] == 0x1bu);\n'
+              '                tl_log_line("a32: TR luaL_loadbuffer(sz=%u, name=%s, %s=%.*s)", CPU.r[2], host(CPU.r[3]) ? (char *)host(CPU.r[3]) : "?", is_bc ? "bc" : "txt", is_bc ? 4 : (int)(CPU.r[2] < 48 ? CPU.r[2] : 48), is_bc ? "LJ" : (b ? b : ""));\n'
+              '            }')
+
+          patch(arm,
+              'static uint32_t G_game_slide;',
+              'static uint32_t G_game_slide, G_lb_lr, G_unz_lr;')
+
+          patch(arm,
+              '    if (G_game_slide && pc >= G_game_slide + 0x165208u && pc <= G_game_slide + 0x3d7014u) {',
+              '    if (G_lb_lr && pc == G_lb_lr) { G_lb_lr = 0; tl_log_line("a32: TR luaL_loadbuffer -> rc=%d", (int32_t)CPU.r[0]); }\n'
+              '    if (G_unz_lr && pc == G_unz_lr) { G_unz_lr = 0; tl_log_line("a32: TR unzOpen -> %#x", CPU.r[0]); }\n'
+              '    if (G_game_slide && pc >= G_game_slide + 0x165208u && pc <= G_game_slide + 0x3d7014u) {')
+
+          patch(arm,
+              '    return fp ? (uint32_t)fseek(fp, (long)(int32_t)off, (int)wh) : (uint32_t)-1;',
+              '    int rc = fp ? fseek(fp, (long)(int32_t)off, (int)wh) : -1;\n'
+              '    static int fsk_n = 0; if (fsk_n++ < 10) tl_log_line("a32: fseek(off=%d, wh=%d) -> %d", (int32_t)off, (int)wh, rc);\n'
+              '    return (uint32_t)rc;')
+
+          patch(arm,
+              '    return fp ? (uint32_t)ftell(fp) : (uint32_t)-1;',
+              '    long rc = fp ? ftell(fp) : -1;\n'
+              '    static int ftl_n = 0; if (ftl_n++ < 10) tl_log_line("a32: ftell() -> %ld", rc);\n'
+              '    return (uint32_t)rc;')
 
           patch("src/app/project.yml", "      - target: HuskJITHelper\n", "")
           patch("src/app/project.yml",
